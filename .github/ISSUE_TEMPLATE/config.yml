@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/kamru1i/sKanner/security/advisories/new
+    about: Please report security or privacy vulnerabilities privately here.
+  - name: Free Hosting & Cloud Backup Guide
+    url: https://github.com/kamru1i/sKanner/blob/main/FREE_HOSTING_AND_CLOUD_GUIDE.md
+    about: Setup guide for Firebase App Distribution, Obtainium, and free Google Drive backups.

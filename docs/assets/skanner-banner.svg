@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="sKanner banner">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#003731" />
+      <stop offset="50%" stop-color="#005048" />
+      <stop offset="100%" stop-color="#006A60" />
+    </linearGradient>
+    <linearGradient id="laserGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.1" />
+      <stop offset="50%" stop-color="#34D399" stop-opacity="1" />
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.1" />
+    </linearGradient>
+    <filter id="glow" x="-20%" y="-40%" width="140%" height="180%">
+      <feGaussianBlur stdDeviation="5" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#9DF2E5" stroke-opacity="0.06" stroke-width="1" />
+    </pattern>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1200" height="320" rx="24" fill="url(#bgGrad)" />
+  <rect width="1200" height="320" rx="24" fill="url(#grid)" />
+
+  <!-- Decorative subtle circles -->
+  <circle cx="1090" cy="40" r="160" fill="#53DBC9" fill-opacity="0.07" />
+  <circle cx="140" cy="300" r="120" fill="#10B981" fill-opacity="0.08" />
+
+  <!-- App Icon Emblem (left) -->
+  <g transform="translate(88, 66)">
+    <rect x="0" y="0" width="188" height="188" rx="40" fill="#002B26" fill-opacity="0.55" stroke="#9DF2E5" stroke-opacity="0.25" stroke-width="2" />
+    <!-- Scan corner brackets -->
+    <path d="M36 62 L36 42 C36 38.7 38.7 36 42 36 L62 36" fill="none" stroke="#9DF2E5" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M126 36 L146 36 C149.3 36 152 38.7 152 42 L152 62" fill="none" stroke="#9DF2E5" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M152 126 L152 146 C152 149.3 149.3 152 146 152 L126 152" fill="none" stroke="#9DF2E5" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M62 152 L42 152 C38.7 152 36 149.3 36 146 L36 126" fill="none" stroke="#9DF2E5" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
+    <!-- Document Sheet -->
+    <rect x="57" y="48" width="74" height="92" rx="9" fill="#FFFFFF" />
+    <line x1="71" y1="68" x2="117" y2="68" stroke="#006A60" stroke-width="6.5" stroke-linecap="round" />
+    <line x1="71" y1="86" x2="109" y2="86" stroke="#006A60" stroke-width="6.5" stroke-linecap="round" />
+    <line x1="71" y1="104" x2="103" y2="104" stroke="#006A60" stroke-width="6.5" stroke-linecap="round" />
+    <line x1="71" y1="122" x2="94" y2="122" stroke="#53DBC9" stroke-width="6.5" stroke-linecap="round" />
+    <!-- Glowing Laser Scan Bar -->
+    <line x1="42" y1="95" x2="146" y2="95" stroke="url(#laserGrad)" stroke-width="7" stroke-linecap="round" filter="url(#glow)" />
+  </g>
+
+  <!-- Title & Tagline -->
+  <g transform="translate(320, 118)">
+    <text x="0" y="0" font-family="Segoe UI, Inter, -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="76" font-weight="800" fill="#FFFFFF" letter-spacing="-1.5">sKanner</text>
+    <text x="2" y="44" font-family="Segoe UI, Inter, -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="24" font-weight="500" fill="#CCFBF1">100% Offline · Watermark-Free · Anti-Edge-Blur Android Document &amp; ID Scanner</text>
+
+    <!-- Feature Pills -->
+    <g transform="translate(2, 72)" font-family="Segoe UI, Inter, -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="600">
+      <rect x="0" y="0" width="150" height="34" rx="17" fill="#003731" fill-opacity="0.7" stroke="#53DBC9" stroke-opacity="0.45" />
+      <text x="75" y="22" text-anchor="middle" fill="#9DF2E5">OpenCV 4.14 LAB</text>
+
+      <rect x="164" y="0" width="166" height="34" rx="17" fill="#003731" fill-opacity="0.7" stroke="#53DBC9" stroke-opacity="0.45" />
+      <text x="247" y="22" text-anchor="middle" fill="#9DF2E5">Searchable OCR PDF</text>
+
+      <rect x="344" y="0" width="164" height="34" rx="17" fill="#003731" fill-opacity="0.7" stroke="#53DBC9" stroke-opacity="0.45" />
+      <text x="426" y="22" text-anchor="middle" fill="#9DF2E5">ID Card 2-in-1 A4</text>
+
+      <rect x="522" y="0" width="166" height="34" rx="17" fill="#003731" fill-opacity="0.7" stroke="#53DBC9" stroke-opacity="0.45" />
+      <text x="605" y="22" text-anchor="middle" fill="#9DF2E5">Android 13–16 · 16 KB</text>
+    </g>
+  </g>
+</svg>

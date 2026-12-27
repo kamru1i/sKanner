@@ -1,0 +1,7 @@
+Initial open-source release v1.0.0:
+- 4-layer anti-edge-blur camera (1.5x flat-field zoom, gyro level bubble, 5-zone Laplacian sharpness check, auto-capture).
+- LAB multi-channel document edge detection, 2.5x crop loupe, and 3D homography dewarp.
+- 6 non-destructive OpenCV LAB filters with sliders, press-hold compare, and Apply to All.
+- Watermark-free searchable PDF export (A4, Letter, Fit Image, ID Card 2-in-1 A4) with offline ML Kit OCR.
+- Zero-cost SAF cloud folder auto-backup, optional Google Drive REST v3 sync, and built-in GitHub Releases updater.
+- Supports Android 13–16 (minSdk 33, targetSdk 36) with 16 KB native page-size alignment.

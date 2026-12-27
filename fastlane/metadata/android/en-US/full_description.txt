@@ -1,0 +1,9 @@
+sKanner is a 100% offline, open-source, zero-watermark Android document and ID card scanner built with Kotlin, Jetpack Compose, CameraX, OpenCV 4.14, and on-device ML Kit OCR.
+
+Key Features:
+• 4-Layer Anti-Edge-Blur Capture Engine: 1.5x flat-field default zoom (1.0x / 1.5x / 2.0x), dual-reticle gyroscope flatness bubble, 5-zone real-time Laplacian sharpness indicator (center + 4 corners), and optional auto-capture gate.
+• LAB Multi-Channel Edge Detection: Detects white paper even on pale desks with EMA corner smoothing, draggable 4-corner + midpoint handles, circular 2.5x magnifier loupe, and pinhole 3D homography true aspect-ratio dewarp.
+• 6 Non-Destructive CamScanner-Style Filters: Magic Color, Auto Enhance, Crisp B&W, Grayscale Pro, Lighten, and Original — using LAB L-channel shadow removal so blue ink and red stamps stay vivid.
+• ID Card 2-in-1 A4 Layout & Searchable Offline PDFs: Export clean, watermark-free A4, Letter, Fit-Image, or 2-sided ID Card A4 PDFs with an embedded searchable OCR text layer and live file-size estimation.
+• Document Library & Zero-Cost Personal Cloud Sync: Folders, full-text search across titles and OCR text inside scans, page reordering, document merge, Photo Picker import, and optional auto-backup to your own Google Drive, OneDrive, or Nextcloud folder.
+• Built-In GitHub Releases Updater & 16 KB Page-Size Ready: Built for Android 13–16 (API 33–36) with zero ads, zero trackers, and zero forced logins.

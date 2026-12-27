@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a crash, camera/edge-detection issue, filter artifact, or PDF export bug.
+title: "[Bug]: "
+labels: [ "bug" ]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **`sKanner`**! Please provide as much detail as possible so we can reproduce and fix it quickly.
+  - type: input
+    id: app_version
+    attributes:
+      label: App Version
+      placeholder: e.g. v1.0.0
+    validations:
+      required: true
+  - type: input
+    id: device_info
+    attributes:
+      label: Device Model & Android Version
+      placeholder: e.g. Pixel 7 / Samsung A54 — Android 13 (API 33)
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area Affected
+      options:
+        - Camera / Anti-Edge-Blur / Zoom
+        - Edge Detection / Crop Loupe
+        - Filters (Magic Color, Auto, B&W, etc.)
+        - OCR / Searchable PDF / ID Card 2-in-1
+        - Free Cloud Backup (SAF / Google Drive)
+        - In-App Updater / Installation
+        - Library / Folders / Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open sKanner and tap Scan
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+      placeholder: Describe what you expected to happen and what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Screenshots (Optional)
+      description: Please blur or redact any sensitive personal documents before attaching screenshots.
