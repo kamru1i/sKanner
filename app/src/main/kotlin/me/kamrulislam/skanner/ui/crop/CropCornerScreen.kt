@@ -4,7 +4,8 @@ import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -54,6 +55,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -87,7 +89,8 @@ fun CropCornerScreen(
     val scope = rememberCoroutineScope()
 
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var quad by remember { mutableStateOf(NormalizedQuad.DEFAULT_INSET) }
+    val quadState = remember { mutableStateOf(NormalizedQuad.DEFAULT_INSET) }
+    var quad by quadState
     var rotationSteps by remember { mutableIntStateOf(0) }
     var preset by remember { mutableStateOf(AspectPreset.AUTO_TRUE) }
     var isSaving by remember { mutableStateOf(false) }
@@ -215,6 +218,9 @@ fun CropCornerScreen(
         }
 
         val imageBitmap = remember(bmp) { bmp.asImageBitmap() }
+        val density = LocalDensity.current
+        val cornerHitRadiusPx = remember(density) { with(density) { 52.dp.toPx() } }
+        val edgeHitRadiusPx = remember(density) { with(density) { 58.dp.toPx() } }
 
         Box(
             modifier = Modifier
@@ -226,7 +232,7 @@ fun CropCornerScreen(
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(bmp, quad) {
+                    .pointerInput(bmp) {
                         fun imgRect(): Rect {
                             val s = min(size.width / bmp.width.toFloat(), size.height / bmp.height.toFloat())
                             val w = bmp.width * s
@@ -237,88 +243,101 @@ fun CropCornerScreen(
                         }
 
                         fun toScreen(p: NormPoint, r: Rect) = Offset(r.left + p.x * r.width, r.top + p.y * r.height)
-                        fun toNorm(o: Offset, r: Rect) = NormPoint(
-                            ((o.x - r.left) / r.width.coerceAtLeast(1f)).coerceIn(0f, 1f),
-                            ((o.y - r.top) / r.height.coerceAtLeast(1f)).coerceIn(0f, 1f),
-                        )
 
-                        detectDragGestures(
-                            onDragStart = { start ->
-                                val r = imgRect()
-                                val tl = toScreen(quad.topLeft, r)
-                                val tr = toScreen(quad.topRight, r)
-                                val br = toScreen(quad.bottomRight, r)
-                                val bl = toScreen(quad.bottomLeft, r)
-                                val midTop = (tl + tr) * 0.5f
-                                val midRight = (tr + br) * 0.5f
-                                val midBot = (bl + br) * 0.5f
-                                val midLeft = (tl + bl) * 0.5f
+                        fun handlePoint(q: NormalizedQuad, h: DragHandle): NormPoint = when (h) {
+                            DragHandle.TL -> q.topLeft
+                            DragHandle.TR -> q.topRight
+                            DragHandle.BR -> q.bottomRight
+                            DragHandle.BL -> q.bottomLeft
+                            DragHandle.TOP -> NormPoint((q.topLeft.x + q.topRight.x) * 0.5f, (q.topLeft.y + q.topRight.y) * 0.5f)
+                            DragHandle.BOTTOM -> NormPoint((q.bottomLeft.x + q.bottomRight.x) * 0.5f, (q.bottomLeft.y + q.bottomRight.y) * 0.5f)
+                            DragHandle.LEFT -> NormPoint((q.topLeft.x + q.bottomLeft.x) * 0.5f, (q.topLeft.y + q.bottomLeft.y) * 0.5f)
+                            DragHandle.RIGHT -> NormPoint((q.topRight.x + q.bottomRight.x) * 0.5f, (q.topRight.y + q.bottomRight.y) * 0.5f)
+                        }
 
-                                val candidates = listOf(
-                                    DragHandle.TL to tl,
-                                    DragHandle.TR to tr,
-                                    DragHandle.BR to br,
-                                    DragHandle.BL to bl,
-                                    DragHandle.TOP to midTop,
-                                    DragHandle.RIGHT to midRight,
-                                    DragHandle.BOTTOM to midBot,
-                                    DragHandle.LEFT to midLeft,
-                                )
-                                val nearest = candidates.minByOrNull { hypot(it.second.x - start.x, it.second.y - start.y) }
-                                if (nearest != null && hypot(nearest.second.x - start.x, nearest.second.y - start.y) < 110f) {
-                                    activeHandle = nearest.first
-                                    activePoint = toNorm(nearest.second, r)
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val r0 = imgRect()
+                            val startQuad = quadState.value
+                            val startPos = down.position
+
+                            val corners = listOf(
+                                DragHandle.TL to toScreen(startQuad.topLeft, r0),
+                                DragHandle.TR to toScreen(startQuad.topRight, r0),
+                                DragHandle.BR to toScreen(startQuad.bottomRight, r0),
+                                DragHandle.BL to toScreen(startQuad.bottomLeft, r0),
+                            )
+                            val midpoints = listOf(
+                                DragHandle.TOP to toScreen(handlePoint(startQuad, DragHandle.TOP), r0),
+                                DragHandle.RIGHT to toScreen(handlePoint(startQuad, DragHandle.RIGHT), r0),
+                                DragHandle.BOTTOM to toScreen(handlePoint(startQuad, DragHandle.BOTTOM), r0),
+                                DragHandle.LEFT to toScreen(handlePoint(startQuad, DragHandle.LEFT), r0),
+                            )
+
+                            val nearestCorner = corners.minByOrNull { hypot(it.second.x - startPos.x, it.second.y - startPos.y) }
+                            val nearestMid = midpoints.minByOrNull { hypot(it.second.x - startPos.x, it.second.y - startPos.y) }
+
+                            val pickedHandle = when {
+                                nearestCorner != null && hypot(nearestCorner.second.x - startPos.x, nearestCorner.second.y - startPos.y) <= cornerHitRadiusPx ->
+                                    nearestCorner.first
+                                nearestMid != null && hypot(nearestMid.second.x - startPos.x, nearestMid.second.y - startPos.y) <= edgeHitRadiusPx ->
+                                    nearestMid.first
+                                else -> null
+                            } ?: return@awaitEachGesture
+
+                            down.consume()
+                            activeHandle = pickedHandle
+                            activePoint = handlePoint(startQuad, pickedHandle)
+
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) break
+                                    change.consume()
+
+                                    val r = imgRect()
+                                    val dx = (change.position.x - startPos.x) / r.width.coerceAtLeast(1f)
+                                    val dy = (change.position.y - startPos.y) / r.height.coerceAtLeast(1f)
+
+                                    val updated = when (pickedHandle) {
+                                        DragHandle.TL -> startQuad.copy(
+                                            topLeft = NormPoint(startQuad.topLeft.x + dx, startQuad.topLeft.y + dy).clamped(),
+                                        )
+                                        DragHandle.TR -> startQuad.copy(
+                                            topRight = NormPoint(startQuad.topRight.x + dx, startQuad.topRight.y + dy).clamped(),
+                                        )
+                                        DragHandle.BR -> startQuad.copy(
+                                            bottomRight = NormPoint(startQuad.bottomRight.x + dx, startQuad.bottomRight.y + dy).clamped(),
+                                        )
+                                        DragHandle.BL -> startQuad.copy(
+                                            bottomLeft = NormPoint(startQuad.bottomLeft.x + dx, startQuad.bottomLeft.y + dy).clamped(),
+                                        )
+                                        DragHandle.TOP -> startQuad.copy(
+                                            topLeft = NormPoint(startQuad.topLeft.x, startQuad.topLeft.y + dy).clamped(),
+                                            topRight = NormPoint(startQuad.topRight.x, startQuad.topRight.y + dy).clamped(),
+                                        )
+                                        DragHandle.BOTTOM -> startQuad.copy(
+                                            bottomLeft = NormPoint(startQuad.bottomLeft.x, startQuad.bottomLeft.y + dy).clamped(),
+                                            bottomRight = NormPoint(startQuad.bottomRight.x, startQuad.bottomRight.y + dy).clamped(),
+                                        )
+                                        DragHandle.LEFT -> startQuad.copy(
+                                            topLeft = NormPoint(startQuad.topLeft.x + dx, startQuad.topLeft.y).clamped(),
+                                            bottomLeft = NormPoint(startQuad.bottomLeft.x + dx, startQuad.bottomLeft.y).clamped(),
+                                        )
+                                        DragHandle.RIGHT -> startQuad.copy(
+                                            topRight = NormPoint(startQuad.topRight.x + dx, startQuad.topRight.y).clamped(),
+                                            bottomRight = NormPoint(startQuad.bottomRight.x + dx, startQuad.bottomRight.y).clamped(),
+                                        )
+                                    }
+                                    quadState.value = updated
+                                    activePoint = handlePoint(updated, pickedHandle)
                                 }
-                            },
-                            onDragEnd = {
+                            } finally {
                                 activeHandle = null
                                 activePoint = null
-                            },
-                            onDragCancel = {
-                                activeHandle = null
-                                activePoint = null
-                            },
-                            onDrag = { change, dragAmount ->
-                                val handle = activeHandle ?: return@detectDragGestures
-                                change.consume()
-                                val r = imgRect()
-                                val dx = dragAmount.x / r.width.coerceAtLeast(1f)
-                                val dy = dragAmount.y / r.height.coerceAtLeast(1f)
-
-                                quad = when (handle) {
-                                    DragHandle.TL -> quad.copy(topLeft = NormPoint(quad.topLeft.x + dx, quad.topLeft.y + dy).clamped())
-                                    DragHandle.TR -> quad.copy(topRight = NormPoint(quad.topRight.x + dx, quad.topRight.y + dy).clamped())
-                                    DragHandle.BR -> quad.copy(bottomRight = NormPoint(quad.bottomRight.x + dx, quad.bottomRight.y + dy).clamped())
-                                    DragHandle.BL -> quad.copy(bottomLeft = NormPoint(quad.bottomLeft.x + dx, quad.bottomLeft.y + dy).clamped())
-                                    DragHandle.TOP -> quad.copy(
-                                        topLeft = NormPoint(quad.topLeft.x, quad.topLeft.y + dy).clamped(),
-                                        topRight = NormPoint(quad.topRight.x, quad.topRight.y + dy).clamped(),
-                                    )
-                                    DragHandle.BOTTOM -> quad.copy(
-                                        bottomLeft = NormPoint(quad.bottomLeft.x, quad.bottomLeft.y + dy).clamped(),
-                                        bottomRight = NormPoint(quad.bottomRight.x, quad.bottomRight.y + dy).clamped(),
-                                    )
-                                    DragHandle.LEFT -> quad.copy(
-                                        topLeft = NormPoint(quad.topLeft.x + dx, quad.topLeft.y).clamped(),
-                                        bottomLeft = NormPoint(quad.bottomLeft.x + dx, quad.bottomLeft.y).clamped(),
-                                    )
-                                    DragHandle.RIGHT -> quad.copy(
-                                        topRight = NormPoint(quad.topRight.x + dx, quad.topRight.y).clamped(),
-                                        bottomRight = NormPoint(quad.bottomRight.x + dx, quad.bottomRight.y).clamped(),
-                                    )
-                                }
-                                activePoint = when (handle) {
-                                    DragHandle.TL -> quad.topLeft
-                                    DragHandle.TR -> quad.topRight
-                                    DragHandle.BR -> quad.bottomRight
-                                    DragHandle.BL -> quad.bottomLeft
-                                    DragHandle.TOP -> NormPoint((quad.topLeft.x + quad.topRight.x) * 0.5f, (quad.topLeft.y + quad.topRight.y) * 0.5f)
-                                    DragHandle.BOTTOM -> NormPoint((quad.bottomLeft.x + quad.bottomRight.x) * 0.5f, (quad.bottomLeft.y + quad.bottomRight.y) * 0.5f)
-                                    DragHandle.LEFT -> NormPoint((quad.topLeft.x + quad.bottomLeft.x) * 0.5f, (quad.topLeft.y + quad.bottomLeft.y) * 0.5f)
-                                    DragHandle.RIGHT -> NormPoint((quad.topRight.x + quad.bottomRight.x) * 0.5f, (quad.topRight.y + quad.bottomRight.y) * 0.5f)
-                                }
-                            },
-                        )
+                            }
+                        }
                     },
             ) {
                 val scale = min(size.width / bmp.width.toFloat(), size.height / bmp.height.toFloat())
@@ -349,16 +368,34 @@ fun CropCornerScreen(
                 drawPath(polyPath, color = SharpGreen.copy(alpha = 0.14f))
                 drawPath(polyPath, color = SharpGreen, style = Stroke(width = 5f))
 
-                // 4 Corner handles
-                listOf(tl, tr, br, bl).forEach { c ->
-                    drawCircle(Color.White, radius = 20f, center = c)
-                    drawCircle(SharpGreen, radius = 14f, center = c)
+                // 4 Corner handles (highlight active handle visually)
+                listOf(
+                    DragHandle.TL to tl,
+                    DragHandle.TR to tr,
+                    DragHandle.BR to br,
+                    DragHandle.BL to bl,
+                ).forEach { (h, c) ->
+                    val isActive = activeHandle == h
+                    if (isActive) {
+                        drawCircle(SharpGreen.copy(alpha = 0.28f), radius = 34f, center = c)
+                    }
+                    drawCircle(Color.White, radius = if (isActive) 24f else 20f, center = c)
+                    drawCircle(SharpGreen, radius = if (isActive) 17f else 14f, center = c)
                 }
 
                 // 4 Midpoint edge handles
-                listOf((tl + tr) * 0.5f, (tr + br) * 0.5f, (bl + br) * 0.5f, (tl + bl) * 0.5f).forEach { m ->
-                    drawCircle(Color.White, radius = 12f, center = m)
-                    drawCircle(SharpGreen, radius = 8f, center = m)
+                listOf(
+                    DragHandle.TOP to (tl + tr) * 0.5f,
+                    DragHandle.RIGHT to (tr + br) * 0.5f,
+                    DragHandle.BOTTOM to (bl + br) * 0.5f,
+                    DragHandle.LEFT to (tl + bl) * 0.5f,
+                ).forEach { (h, m) ->
+                    val isActive = activeHandle == h
+                    if (isActive) {
+                        drawCircle(SharpGreen.copy(alpha = 0.28f), radius = 26f, center = m)
+                    }
+                    drawCircle(Color.White, radius = if (isActive) 16f else 12f, center = m)
+                    drawCircle(SharpGreen, radius = if (isActive) 11f else 8f, center = m)
                 }
 
                 // Circular 2.5x Magnifier Loupe offset above thumb while dragging
