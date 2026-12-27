@@ -116,7 +116,7 @@ class AppUpdateChecker(context: Context) {
     }
 
     companion object {
-        const val DEFAULT_REPO = "kamrulislam/sKanner"
+        const val DEFAULT_REPO = "kamru1i/sKanner"
         private const val KEY_REPO = "github_repo"
         private val TAG_REGEX = Regex(""""tag_name"\s*:\s*"([^"]+)"""")
         private val HTML_URL_REGEX = Regex(""""html_url"\s*:\s*"(https://github\.com/[^"]+/releases/tag/[^"]+)"""")

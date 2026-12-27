@@ -16,3 +16,5 @@ local.properties
 *.jks
 *.keystore
 keystore.properties
+github-secrets.local.txt
+set-github-secrets.local.ps1
