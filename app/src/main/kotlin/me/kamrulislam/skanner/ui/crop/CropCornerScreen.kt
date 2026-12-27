@@ -4,11 +4,13 @@ import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,9 +23,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.RotateLeft
 import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.rounded.AutoFixHigh
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -32,7 +35,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -47,6 +49,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
@@ -54,9 +57,11 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -85,11 +90,10 @@ fun CropCornerScreen(
     pageId: Long,
     isIdCardPreset: Boolean = false,
     fromCamera: Boolean = false,
-    confirmLabel: String = "Confirm",
-    showFinishBatchButton: Boolean = false,
+    isReCropFromEditor: Boolean = false,
+    confirmLabel: String = "Next",
     onBack: () -> Unit,
     onRetake: (() -> Unit)? = null,
-    onFinishBatch: (() -> Unit)? = null,
     onConfirmed: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -106,6 +110,22 @@ fun CropCornerScreen(
     var activeHandle by remember { mutableStateOf<DragHandle?>(null) }
     var activePoint by remember { mutableStateOf<NormPoint?>(null) }
 
+    fun confirmAndStraighten() {
+        if (isSaving || previewBitmap == null) return
+        scope.launch {
+            isSaving = true
+            runCatching {
+                container.repository.recropAndWarpPage(pageId, quad, rotationSteps, preset)
+            }.onSuccess {
+                isSaving = false
+                onConfirmed()
+            }.onFailure { err ->
+                isSaving = false
+                Toast.makeText(context, "Warp failed: ${err.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     LaunchedEffect(pageId) {
         val page = container.repository.getPage(pageId) ?: return@LaunchedEffect
         quad = NormalizedQuad.fromJson(page.cropPointsJson)
@@ -118,7 +138,7 @@ fun CropCornerScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Adjust Corners") },
+                title = { Text(if (isReCropFromEditor) "Adjust Crop" else "Crop & Straighten") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back")
@@ -133,53 +153,18 @@ fun CropCornerScreen(
                             Text("Retake")
                         }
                     }
-                    if (showFinishBatchButton && onFinishBatch != null) {
-                        OutlinedButton(
-                            enabled = !isSaving && previewBitmap != null,
-                            onClick = {
-                                scope.launch {
-                                    isSaving = true
-                                    runCatching {
-                                        container.repository.recropAndWarpPage(pageId, quad, rotationSteps, preset)
-                                    }.onSuccess {
-                                        isSaving = false
-                                        onFinishBatch()
-                                    }.onFailure { err ->
-                                        isSaving = false
-                                        Toast.makeText(context, "Warp failed: ${err.message}", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            },
-                            modifier = Modifier.padding(end = 6.dp),
-                        ) {
-                            Text("Finish")
-                        }
-                    }
-                    Button(
+                    TextButton(
                         enabled = !isSaving && previewBitmap != null,
-                        onClick = {
-                            scope.launch {
-                                isSaving = true
-                                runCatching {
-                                    container.repository.recropAndWarpPage(pageId, quad, rotationSteps, preset)
-                                }.onSuccess {
-                                    isSaving = false
-                                    onConfirmed()
-                                }.onFailure { err ->
-                                    isSaving = false
-                                    Toast.makeText(context, "Warp failed: ${err.message}", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        },
-                        modifier = Modifier.padding(end = 8.dp),
+                        onClick = { confirmAndStraighten() },
+                        modifier = Modifier.padding(end = 4.dp),
                     ) {
                         if (isSaving) {
                             CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
                         } else {
-                            Icon(Icons.Rounded.Check, null, Modifier.size(18.dp))
+                            Text(confirmLabel, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.width(2.dp))
+                            Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.size(18.dp))
                         }
-                        Spacer(Modifier.width(4.dp))
-                        Text(confirmLabel)
                     }
                 },
             )
@@ -190,7 +175,8 @@ fun CropCornerScreen(
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surface)
                     .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 // Aspect ratio preset chips
                 Row(
@@ -205,41 +191,70 @@ fun CropCornerScreen(
                         )
                     }
                 }
+                // CamScanner thumb-zone bottom bar: Left | Right | Auto | All | Next ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TextButton(onClick = {
-                        val bmp = previewBitmap ?: return@TextButton
-                        scope.launch {
-                            val detected = withContext(Dispatchers.Default) {
-                                DocumentQuadDetector.detectFromBitmap(bmp)
+                    CropToolItem(
+                        icon = Icons.AutoMirrored.Rounded.RotateLeft,
+                        label = "Left",
+                        enabled = !isSaving && previewBitmap != null,
+                        onClick = {
+                            val bmp = previewBitmap ?: return@CropToolItem
+                            previewBitmap = ExifBitmapLoader.rotateBitmap270(bmp)
+                            quad = quad.rotate90CounterClockwise()
+                            rotationSteps = (rotationSteps + 3) % 4
+                        },
+                    )
+                    CropToolItem(
+                        icon = Icons.AutoMirrored.Rounded.RotateRight,
+                        label = "Right",
+                        enabled = !isSaving && previewBitmap != null,
+                        onClick = {
+                            val bmp = previewBitmap ?: return@CropToolItem
+                            previewBitmap = ExifBitmapLoader.rotateBitmap90(bmp)
+                            quad = quad.rotate90Clockwise()
+                            rotationSteps = (rotationSteps + 1) % 4
+                        },
+                    )
+                    CropToolItem(
+                        icon = Icons.Rounded.AutoFixHigh,
+                        label = "Auto",
+                        enabled = !isSaving && previewBitmap != null,
+                        onClick = {
+                            val bmp = previewBitmap ?: return@CropToolItem
+                            scope.launch {
+                                val detected = withContext(Dispatchers.Default) {
+                                    DocumentQuadDetector.detectFromBitmap(bmp)
+                                }
+                                if (detected != null) {
+                                    quad = detected
+                                } else {
+                                    Toast.makeText(context, "No clear border found", Toast.LENGTH_SHORT).show()
+                                }
                             }
-                            if (detected != null) {
-                                quad = detected
-                            } else {
-                                Toast.makeText(context, "No clear border found", Toast.LENGTH_SHORT).show()
-                            }
+                        },
+                    )
+                    CropToolItem(
+                        icon = Icons.Rounded.Fullscreen,
+                        label = "All",
+                        enabled = !isSaving && previewBitmap != null,
+                        onClick = { quad = NormalizedQuad.FULL },
+                    )
+                    Button(
+                        enabled = !isSaving && previewBitmap != null,
+                        onClick = { confirmAndStraighten() },
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        if (isSaving) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                        } else {
+                            Text(confirmLabel, maxLines = 1)
+                            Spacer(Modifier.width(4.dp))
+                            Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.size(18.dp))
                         }
-                    }) {
-                        Icon(Icons.Rounded.AutoFixHigh, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Auto")
-                    }
-                    TextButton(onClick = { quad = NormalizedQuad.FULL }) {
-                        Icon(Icons.Rounded.Fullscreen, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Full")
-                    }
-                    TextButton(onClick = {
-                        val bmp = previewBitmap ?: return@TextButton
-                        previewBitmap = ExifBitmapLoader.rotateBitmap90(bmp)
-                        quad = quad.rotate90Clockwise()
-                        rotationSteps = (rotationSteps + 1) % 4
-                    }) {
-                        Icon(Icons.AutoMirrored.Rounded.RotateRight, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Rotate 90°")
                     }
                 }
             }
@@ -480,5 +495,36 @@ fun CropCornerScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CropToolItem(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val color = if (enabled) {
+        MaterialTheme.colorScheme.onSurface
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+    }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        Icon(icon, contentDescription = label, tint = color, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            color = color,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
     }
 }

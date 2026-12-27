@@ -100,6 +100,7 @@ fun HomeScreen(
     onIdCardClick: () -> Unit,
     onOpenDocument: (Long) -> Unit,
     onOpenNewSingleImport: (docId: Long, pageId: Long) -> Unit,
+    onOpenNewMultiImport: (docId: Long, firstPageId: Long) -> Unit,
     onSettingsClick: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -132,6 +133,8 @@ fun HomeScreen(
                     isImporting = false
                     if (imported.size == 1) {
                         onOpenNewSingleImport(docId, imported.first().id)
+                    } else if (imported.isNotEmpty()) {
+                        onOpenNewMultiImport(docId, imported.first().id)
                     } else {
                         onOpenDocument(docId)
                     }

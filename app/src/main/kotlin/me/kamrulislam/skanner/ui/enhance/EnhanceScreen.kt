@@ -27,9 +27,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.RotateRight
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.Crop
@@ -45,6 +47,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -63,12 +66,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -79,9 +85,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.kamrulislam.skanner.AppContainer
+import me.kamrulislam.skanner.EnhanceContinuation
 import me.kamrulislam.skanner.cv.DocumentFilters
 import me.kamrulislam.skanner.cv.ExifBitmapLoader
 import me.kamrulislam.skanner.cv.FilterSettings
@@ -108,8 +117,11 @@ fun EnhanceScreen(
     container: AppContainer,
     docId: Long,
     pageId: Long,
+    continuation: EnhanceContinuation = EnhanceContinuation.EDIT_EXISTING,
     onBack: () -> Unit,
     onCropCurrentPage: (pageId: Long, isIdCard: Boolean) -> Unit,
+    onRetake: (() -> Unit)? = null,
+    onContinueNextCapture: (() -> Unit)? = null,
     onDocumentEmpty: () -> Unit,
     onDone: () -> Unit,
 ) {
@@ -127,6 +139,12 @@ fun EnhanceScreen(
     val currentIndex = pages.indexOfFirst { it.id == currentPageId }
 
     var basePreview by remember { mutableStateOf<Bitmap?>(null) }
+    val fastPreview = remember(basePreview) {
+        basePreview?.let { ExifBitmapLoader.downscaleForPreview(it, 780) }
+    }
+    val thumbSource = remember(basePreview) {
+        basePreview?.let { ExifBitmapLoader.downscaleForPreview(it, 180) }
+    }
     var renderedPreview by remember { mutableStateOf<Bitmap?>(null) }
     var thumbnails by remember { mutableStateOf<Map<FilterType, Bitmap>>(emptyMap()) }
     var settings by remember { mutableStateOf(FilterSettings()) }
@@ -152,8 +170,11 @@ fun EnhanceScreen(
         }
     }
 
-    // Reload preview & thumbnails whenever page changes OR after Crop/Rotate modifies the page
-    val reloadKey = "${currentPageId}_${livePage?.cropPointsJson.orEmpty()}_${livePage?.rotationDeg ?: -1}"
+    // Reload preview whenever page changes OR after Crop/Rotate/AspectPreset rewrites warpedPath
+    val warpedMtime = remember(livePage?.warpedPath, livePage?.cropPointsJson, livePage?.rotationDeg, doc?.updatedAt) {
+        livePage?.warpedPath?.let { File(it).lastModified() } ?: 0L
+    }
+    val reloadKey = "${currentPageId}_${livePage?.cropPointsJson.orEmpty()}_${livePage?.rotationDeg ?: -1}_$warpedMtime"
     LaunchedEffect(reloadKey) {
         val page = container.repository.getPage(currentPageId) ?: return@LaunchedEffect
         val loadedFilter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.AUTO_ENHANCE)
@@ -165,27 +186,85 @@ fun EnhanceScreen(
         panOffset = Offset.Zero
 
         val preview = withContext(Dispatchers.IO) {
-            ExifBitmapLoader.loadUprightBitmap(File(page.warpedPath), maxLongEdge = 1100)
+            ExifBitmapLoader.loadUprightBitmap(File(page.warpedPath), maxLongEdge = 1200)
         }
-        basePreview = preview
+        thumbnails = emptyMap()
         renderedPreview = null
+        basePreview = preview
+    }
 
-        val thumbSource = ExifBitmapLoader.downscaleForPreview(preview, 180)
+    // Tier 1 (0ms 120-FPS GPU): apply Brightness & Contrast directly via ColorMatrix
+    val liveToneColorFilter = remember(holdingOriginal, settings.brightness, settings.contrast) {
+        if (holdingOriginal || (settings.brightness == 0f && settings.contrast == 1.0f)) {
+            null
+        } else {
+            val c = settings.contrast
+            val off = settings.toneOffset()
+            ColorFilter.colorMatrix(
+                ColorMatrix(
+                    floatArrayOf(
+                        c, 0f, 0f, 0f, off,
+                        0f, c, 0f, 0f, off,
+                        0f, 0f, c, 0f, off,
+                        0f, 0f, 0f, 1f, 0f,
+                    ),
+                ),
+            )
+        }
+    }
+
+    // Tier 2 (Non-cancelling conflated OpenCV worker): continuously stream frames while sliding Shadow/Sharpness
+    LaunchedEffect(basePreview, fastPreview) {
+        val src = fastPreview ?: return@LaunchedEffect
+        snapshotFlow {
+            Triple(settings.filterType, settings.shadowClean.roundToInt(), settings.sharpness.roundToInt())
+        }
+            .distinctUntilChanged()
+            .conflate()
+            .collect { (fType, shadowInt, sharpInt) ->
+                val neutralTone = FilterSettings(
+                    filterType = fType,
+                    brightness = 0f,
+                    contrast = 1.0f,
+                    sharpness = sharpInt.toFloat(),
+                    shadowClean = shadowInt.toFloat(),
+                )
+                val out = withContext(Dispatchers.Default) {
+                    runCatching { DocumentFilters.apply(src, neutralTone) }.getOrElse { src }
+                }
+                renderedPreview = out
+            }
+    }
+
+    // Quiet hi-res (1200px) polish once sliding settles — never blanks renderedPreview
+    LaunchedEffect(basePreview, settings.filterType, settings.shadowClean.roundToInt(), settings.sharpness.roundToInt()) {
+        val src = basePreview ?: return@LaunchedEffect
+        delay(180)
+        val neutralTone = FilterSettings(
+            filterType = settings.filterType,
+            brightness = 0f,
+            contrast = 1.0f,
+            sharpness = settings.sharpness.roundToInt().toFloat(),
+            shadowClean = settings.shadowClean.roundToInt().toFloat(),
+        )
+        renderedPreview = withContext(Dispatchers.Default) {
+            runCatching { DocumentFilters.apply(src, neutralTone) }.getOrElse { src }
+        }
+    }
+
+    // Filter preset thumbnails: instant on page load, debounced when shadowClean slider moves
+    LaunchedEffect(thumbSource, settings.shadowClean.roundToInt()) {
+        val src = thumbSource ?: return@LaunchedEffect
+        if (thumbnails.isNotEmpty()) {
+            delay(220)
+        }
+        val shadowVal = settings.shadowClean.roundToInt().toFloat()
         val generated = withContext(Dispatchers.Default) {
             FilterType.entries.associateWith { f ->
-                DocumentFilters.apply(thumbSource, FilterSettings(filterType = f, shadowClean = page.shadowClean))
+                DocumentFilters.apply(src, FilterSettings(filterType = f, shadowClean = shadowVal))
             }
         }
         thumbnails = generated
-    }
-
-    // Re-render live preview smoothly whenever filter or sliders change
-    LaunchedEffect(basePreview, settings) {
-        val src = basePreview ?: return@LaunchedEffect
-        delay(40)
-        renderedPreview = withContext(Dispatchers.Default) {
-            runCatching { DocumentFilters.apply(src, settings) }.getOrElse { src }
-        }
     }
 
     suspend fun flushCurrentFilterIfDirty() {
@@ -193,6 +272,26 @@ fun EnhanceScreen(
             runCatching {
                 container.repository.applyFilterToPage(currentPageId, settings)
                 savedSettings = settings
+            }
+        }
+    }
+
+    fun saveAndRun(afterSave: () -> Unit) {
+        scope.launch {
+            isBusy = true
+            runCatching {
+                if (applyToAll) {
+                    container.repository.applyFilterToAllPages(docId, settings)
+                } else {
+                    container.repository.applyFilterToPage(currentPageId, settings)
+                }
+                savedSettings = settings
+            }.onSuccess {
+                isBusy = false
+                afterSave()
+            }.onFailure { err ->
+                isBusy = false
+                Toast.makeText(context, "Save failed: ${err.message}", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -251,51 +350,81 @@ fun EnhanceScreen(
                     }
                 },
                 actions = {
-                    IconButton(
-                        enabled = !isBusy && livePage != null,
-                        onClick = {
-                            scope.launch {
-                                isBusy = true
-                                flushCurrentFilterIfDirty()
-                                val p = container.repository.getPage(currentPageId)
-                                isBusy = false
-                                if (p != null) {
-                                    val f = File(p.renderedPath)
-                                    if (f.exists()) ShareHelper.shareJpegs(context, listOf(f), doc?.title ?: "sKanner")
-                                }
+                    val actionReady = !isBusy && basePreview != null
+                    when (continuation) {
+                        EnhanceContinuation.ID_CARD_FRONT_CAPTURE -> {
+                            TextButton(
+                                enabled = actionReady,
+                                onClick = { saveAndRun(onDone) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            ) {
+                                Text("Save 1-Side", maxLines = 1)
                             }
-                        },
-                    ) {
-                        Icon(Icons.Rounded.Share, "Share page")
-                    }
-
-                    Button(
-                        enabled = !isBusy && basePreview != null,
-                        onClick = {
-                            scope.launch {
-                                isBusy = true
-                                runCatching {
-                                    if (applyToAll) {
-                                        container.repository.applyFilterToAllPages(docId, settings)
-                                    } else {
-                                        container.repository.applyFilterToPage(currentPageId, settings)
+                            Button(
+                                enabled = actionReady,
+                                onClick = { saveAndRun { onContinueNextCapture?.invoke() ?: onDone() } },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(end = 8.dp),
+                            ) {
+                                if (isBusy) CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                else Text("Next: Back", maxLines = 1)
+                                Spacer(Modifier.width(4.dp))
+                                Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.size(16.dp))
+                            }
+                        }
+                        EnhanceContinuation.BATCH_CAPTURE -> {
+                            OutlinedButton(
+                                enabled = actionReady,
+                                onClick = { saveAndRun { onContinueNextCapture?.invoke() ?: onDone() } },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(end = 6.dp),
+                            ) {
+                                Text("Next Scan", maxLines = 1)
+                            }
+                            Button(
+                                enabled = actionReady,
+                                onClick = { saveAndRun(onDone) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(end = 8.dp),
+                            ) {
+                                if (isBusy) CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                else Icon(Icons.Rounded.Check, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Save (${pages.size.coerceAtLeast(1)})", maxLines = 1)
+                            }
+                        }
+                        EnhanceContinuation.SINGLE_CAPTURE,
+                        EnhanceContinuation.EDIT_EXISTING,
+                        -> {
+                            IconButton(
+                                enabled = !isBusy && livePage != null,
+                                onClick = {
+                                    scope.launch {
+                                        isBusy = true
+                                        flushCurrentFilterIfDirty()
+                                        val p = container.repository.getPage(currentPageId)
+                                        isBusy = false
+                                        if (p != null) {
+                                            val f = File(p.renderedPath)
+                                            if (f.exists()) ShareHelper.shareJpegs(context, listOf(f), doc?.title ?: "sKanner")
+                                        }
                                     }
-                                    savedSettings = settings
-                                }.onSuccess {
-                                    isBusy = false
-                                    onDone()
-                                }.onFailure { err ->
-                                    isBusy = false
-                                    Toast.makeText(context, "Save failed: ${err.message}", Toast.LENGTH_SHORT).show()
-                                }
+                                },
+                            ) {
+                                Icon(Icons.Rounded.Share, "Share page")
                             }
-                        },
-                        modifier = Modifier.padding(end = 8.dp),
-                    ) {
-                        if (isBusy) CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                        else Icon(Icons.Rounded.Check, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Save")
+
+                            Button(
+                                enabled = actionReady,
+                                onClick = { saveAndRun(onDone) },
+                                modifier = Modifier.padding(end = 8.dp),
+                            ) {
+                                if (isBusy) CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                else Icon(Icons.Rounded.Check, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Save", maxLines = 1)
+                            }
+                        }
                     }
                 },
             )
@@ -403,11 +532,11 @@ fun EnhanceScreen(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-                // CamScanner-style 5-Tool Bottom Dock: Crop | Rotate | Adjust | OCR | Delete
+                // CamScanner-style Bottom Dock: Crop | Rotate | Adjust | OCR | [Retake] | Delete
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp),
+                        .padding(horizontal = 4.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -457,6 +586,14 @@ fun EnhanceScreen(
                             }
                         },
                     )
+                    if (onRetake != null) {
+                        EditorDockItem(
+                            icon = Icons.Rounded.CameraAlt,
+                            label = "Retake",
+                            enabled = !isBusy,
+                            onClick = onRetake,
+                        )
+                    }
                     EditorDockItem(
                         icon = Icons.Rounded.Delete,
                         label = "Delete",
@@ -485,6 +622,7 @@ fun EnhanceScreen(
                     bitmap = displayBmp.asImageBitmap(),
                     contentDescription = "Enhanced scan preview",
                     contentScale = ContentScale.Fit,
+                    colorFilter = liveToneColorFilter,
                     modifier = Modifier
                         .fillMaxSize()
                         .transformable(state = transformState)
@@ -621,7 +759,7 @@ private fun EditorDockItem(
         modifier = Modifier
             .clip(RoundedCornerShape(12.dp))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
     ) {
         Icon(icon, contentDescription = label, tint = activeColor, modifier = Modifier.size(22.dp))
         Spacer(Modifier.height(2.dp))

@@ -23,9 +23,9 @@ import kotlin.math.sqrt
 object DocumentQuadDetector {
 
     private const val PROCESS_MAX_DIM = 640.0
-    private const val MIN_AREA_FRACTION = 0.12
+    private const val MIN_AREA_FRACTION = 0.09
     private const val MAX_AREA_FRACTION = 0.98
-    private const val MAX_CORNER_COSINE = 0.45
+    private const val MAX_CORNER_COSINE = 0.55
 
     fun detectFromBitmap(bitmap: Bitmap): NormalizedQuad? {
         Mat().use { rgba ->
@@ -191,7 +191,7 @@ object DocumentQuadDetector {
                                 }
                                 val ordered = NormalizedQuad.orderPoints(normalized)
                                 val aspect = estimateBoxAspect(ordered, width.toFloat(), height.toFloat())
-                                if (ordered.areaFraction() >= MIN_AREA_FRACTION && aspect in 0.38f..2.6f) {
+                                if (ordered.areaFraction() >= MIN_AREA_FRACTION && aspect in 0.30f..3.2f) {
                                     return ordered
                                 }
                             }

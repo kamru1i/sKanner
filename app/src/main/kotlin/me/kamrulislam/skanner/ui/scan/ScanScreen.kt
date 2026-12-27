@@ -89,7 +89,9 @@ import kotlinx.coroutines.launch
 import me.kamrulislam.skanner.AppContainer
 import me.kamrulislam.skanner.camera.DocumentFrameAnalyzer
 import me.kamrulislam.skanner.camera.FrameAnalysisState
+import me.kamrulislam.skanner.camera.ScanSurfaceMode
 import me.kamrulislam.skanner.camera.TiltLevelMonitor
+import me.kamrulislam.skanner.camera.TiltState
 import me.kamrulislam.skanner.cv.AspectPreset
 import me.kamrulislam.skanner.cv.BlurStatus
 import me.kamrulislam.skanner.ui.theme.BlurRed
@@ -97,7 +99,9 @@ import me.kamrulislam.skanner.ui.theme.SharpGreen
 import me.kamrulislam.skanner.ui.theme.WarnAmber
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 enum class ScanMode(val label: String) {
     SINGLE("Single"),
@@ -110,6 +114,7 @@ fun ScanScreen(
     container: AppContainer,
     existingDocId: Long?,
     initialIdCardMode: Boolean,
+    initialModeName: String = "",
     onBack: () -> Unit,
     onPageCaptured: (docId: Long, pageId: Long, mode: ScanMode, newPageCount: Int) -> Unit,
     onFinishBatch: (docId: Long) -> Unit,
@@ -166,12 +171,13 @@ fun ScanScreen(
     }
 
     val tiltMonitor = remember(context) { TiltLevelMonitor(context) }
-    val tiltState by remember { tiltMonitor.observeTilt(levelThresholdDeg = 4.0f) }
-        .collectAsState(initial = me.kamrulislam.skanner.camera.TiltState())
+    val tiltState by remember { tiltMonitor.observeTilt(levelThresholdDeg = 4.5f) }
+        .collectAsState(initial = TiltState())
 
-    var modeName by rememberSaveable(initialIdCardMode, existingDocId) {
+    var modeName by rememberSaveable(initialIdCardMode, existingDocId, initialModeName) {
         mutableStateOf(
             when {
+                initialModeName.isNotBlank() -> initialModeName
                 initialIdCardMode -> ScanMode.ID_CARD.name
                 existingDocId != null -> ScanMode.BATCH.name
                 else -> ScanMode.SINGLE.name
@@ -335,11 +341,11 @@ fun ScanScreen(
         )
     }
 
-    // Auto-capture trigger when quad stable + sharp + flat level satisfied
+    // Auto-capture trigger when quad stable + sharp + adaptive table/wall level satisfied
     LaunchedEffect(analysis, tiltState, autoCaptureEnabled, flatModeEnabled, isCapturing) {
         if (!autoCaptureEnabled || isCapturing) return@LaunchedEffect
         val sharpOk = analysis.sharpness?.isSharpAndReady == true
-        val levelOk = !flatModeEnabled || !tiltState.hasSensor || tiltState.totalTiltDeg <= 5.0f
+        val levelOk = !flatModeEnabled || !tiltState.hasSensor || tiltState.isLevel
         val now = SystemClock.elapsedRealtime()
         if (analysis.isQuadStable && sharpOk && levelOk && now - lastAutoSnapMs > 2200L) {
             lastAutoSnapMs = now
@@ -403,16 +409,29 @@ fun ScanScreen(
                 }
             }
 
-            // Dual-reticle gyroscope flatness level indicator
+            // Adaptive level guide: flat table bubble OR upright wall horizon spirit-level
             if (flatModeEnabled && tiltState.hasSensor) {
                 val cx = size.width * 0.5f
                 val cy = size.height * 0.48f
-                val reticleColor = if (tiltState.isLevel) SharpGreen else Color.White.copy(alpha = 0.7f)
-                drawCircle(reticleColor.copy(alpha = 0.85f), radius = 32f, center = Offset(cx, cy), style = Stroke(3f))
-                val maxOffsetPx = 56f
-                val bx = (tiltState.rollDeg / 20f).coerceIn(-1f, 1f) * maxOffsetPx
-                val by = (tiltState.pitchDeg / 20f).coerceIn(-1f, 1f) * maxOffsetPx
-                drawCircle(reticleColor, radius = 10f, center = Offset(cx + bx, cy + by))
+                if (tiltState.surfaceMode == ScanSurfaceMode.TABLE) {
+                    val reticleColor = if (tiltState.isLevel) SharpGreen else Color.White.copy(alpha = 0.7f)
+                    drawCircle(reticleColor.copy(alpha = 0.85f), radius = 32f, center = Offset(cx, cy), style = Stroke(3f))
+                    val maxOffsetPx = 56f
+                    val bx = (tiltState.rollDeg / 20f).coerceIn(-1f, 1f) * maxOffsetPx
+                    val by = (tiltState.pitchDeg / 20f).coerceIn(-1f, 1f) * maxOffsetPx
+                    drawCircle(reticleColor, radius = 10f, center = Offset(cx + bx, cy + by))
+                } else {
+                    val guideColor = Color.White.copy(alpha = 0.55f)
+                    val barColor = if (tiltState.isLevel) SharpGreen else Color.White.copy(alpha = 0.85f)
+                    drawLine(guideColor, Offset(cx - 72f, cy), Offset(cx - 46f, cy), strokeWidth = 3f, cap = StrokeCap.Round)
+                    drawLine(guideColor, Offset(cx + 46f, cy), Offset(cx + 72f, cy), strokeWidth = 3f, cap = StrokeCap.Round)
+                    drawCircle(barColor.copy(alpha = 0.7f), radius = 10f, center = Offset(cx, cy), style = Stroke(2.5f))
+                    val halfLen = 38f
+                    val rad = Math.toRadians((-tiltState.wallRollDeg).toDouble())
+                    val dx = (cos(rad) * halfLen).toFloat()
+                    val dy = (sin(rad) * halfLen).toFloat()
+                    drawLine(barColor, Offset(cx - dx, cy - dy), Offset(cx + dx, cy + dy), strokeWidth = 5f, cap = StrokeCap.Round)
+                }
             }
 
             // Tap-to-focus ring
@@ -485,23 +504,43 @@ fun ScanScreen(
                 }
             }
 
-            // Live 5-Zone Anti-Edge-Blur Status Pill
-            Surface(
-                color = statusColor.copy(alpha = 0.9f),
-                shape = RoundedCornerShape(20.dp),
+            // Live 5-Zone Anti-Edge-Blur Status Pill + Auto Table/Wall Orientation Badge
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                val promptPrefix = if (mode == ScanMode.ID_CARD) {
-                    if (idCardSide == 0) "1/2 Front ID · " else "2/2 Back ID · "
-                } else {
-                    ""
+                Surface(
+                    color = statusColor.copy(alpha = 0.9f),
+                    shape = RoundedCornerShape(20.dp),
+                ) {
+                    val promptPrefix = if (mode == ScanMode.ID_CARD) {
+                        if (idCardSide == 0) "1/2 Front ID · " else "2/2 Back ID · "
+                    } else {
+                        ""
+                    }
+                    Text(
+                        text = promptPrefix + blurStatus.label,
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
                 }
-                Text(
-                    text = promptPrefix + blurStatus.label,
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                )
+
+                if (flatModeEnabled && tiltState.hasSensor) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(20.dp),
+                    ) {
+                        Text(
+                            text = "${tiltState.surfaceMode.label} · ${if (tiltState.isLevel) "Level" else "${tiltState.totalTiltDeg.roundToInt()}°"}",
+                            color = if (tiltState.isLevel) SharpGreen else Color.White,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
+                }
             }
 
             if (torchEnabled) {

@@ -103,6 +103,8 @@ fun DocumentDetailScreen(
     onBack: () -> Unit,
     onAddPagesViaCamera: (isIdCard: Boolean) -> Unit,
     onEnhancePage: (pageId: Long) -> Unit,
+    onImportedSinglePage: (pageId: Long) -> Unit,
+    onImportedMultiplePages: (firstPageId: Long) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -133,6 +135,13 @@ fun DocumentDetailScreen(
         if (uris.isNotEmpty()) {
             scope.launch {
                 runCatching { container.repository.addPagesFromGalleryUris(docId, uris) }
+                    .onSuccess { imported ->
+                        if (imported.size == 1) {
+                            onImportedSinglePage(imported.first().id)
+                        } else if (imported.isNotEmpty()) {
+                            onImportedMultiplePages(imported.first().id)
+                        }
+                    }
                     .onFailure { Toast.makeText(context, "Import failed: ${it.message}", Toast.LENGTH_SHORT).show() }
             }
         }

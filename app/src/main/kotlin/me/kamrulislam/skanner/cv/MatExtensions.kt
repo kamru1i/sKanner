@@ -94,6 +94,11 @@ data class NormalizedQuad(
         return orderPoints(listOf(rot(topLeft), rot(topRight), rot(bottomRight), rot(bottomLeft)))
     }
 
+    fun rotate90CounterClockwise(): NormalizedQuad {
+        fun rot(p: NormPoint) = NormPoint(p.y, 1f - p.x)
+        return orderPoints(listOf(rot(topLeft), rot(topRight), rot(bottomRight), rot(bottomLeft)))
+    }
+
     /**
      * Pure Kotlin JSON serialization so JVM unit tests never depend on stubbed org.json.
      */
@@ -269,6 +274,13 @@ object ExifBitmapLoader {
 
     fun rotateBitmap90(source: Bitmap): Bitmap {
         val matrix = Matrix().apply { postRotate(90f) }
+        val rotated = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+        if (rotated !== source) source.recycle()
+        return rotated
+    }
+
+    fun rotateBitmap270(source: Bitmap): Bitmap {
+        val matrix = Matrix().apply { postRotate(-90f) }
         val rotated = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
         if (rotated !== source) source.recycle()
         return rotated

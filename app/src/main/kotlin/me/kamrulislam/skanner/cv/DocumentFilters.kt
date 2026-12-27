@@ -30,7 +30,10 @@ data class FilterSettings(
     val contrast: Float = 1.0f,    // 0.5f .. 2.0f
     val sharpness: Float = 28f,    // 0f .. 100f
     val shadowClean: Float = 80f,  // 0f .. 100f
-)
+) {
+    /** Mid-gray (128) pivot offset matching Compose/Android ColorMatrix 1-to-1. */
+    fun toneOffset(): Float = 128f * (1f - contrast) + brightness
+}
 
 /**
  * Commercial-grade ratio-preserving illumination & smart document enhancement engine.
@@ -74,16 +77,6 @@ object DocumentFilters {
                         FilterType.CRISP_BW -> applyCrispBw(rgb, filtered, settings.shadowClean)
                     }
 
-                    // User brightness / contrast adjustments
-                    if (settings.contrast != 1.0f || settings.brightness != 0f) {
-                        filtered.convertTo(
-                            filtered,
-                            -1,
-                            settings.contrast.toDouble(),
-                            settings.brightness.toDouble(),
-                        )
-                    }
-
                     // Single-pass noise-gated smart sharpen (never triple-sharpen JPEGs)
                     val sharpStrength = (settings.sharpness / 100.0).coerceIn(0.0, 1.0)
                     if (settings.filterType != FilterType.ORIGINAL &&
@@ -91,6 +84,16 @@ object DocumentFilters {
                         sharpStrength > 0.05
                     ) {
                         applyNoiseGatedSharpen(filtered, amount = sharpStrength * 0.90)
+                    }
+
+                    // User brightness / contrast adjustments (mid-gray 128 pivot; matches live GPU ColorMatrix)
+                    if (settings.contrast != 1.0f || settings.brightness != 0f) {
+                        filtered.convertTo(
+                            filtered,
+                            -1,
+                            settings.contrast.toDouble(),
+                            settings.toneOffset().toDouble(),
+                        )
                     }
 
                     Mat().use { outRgba ->
