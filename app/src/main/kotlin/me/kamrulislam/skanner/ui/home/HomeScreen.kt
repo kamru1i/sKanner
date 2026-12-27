@@ -99,6 +99,7 @@ fun HomeScreen(
     onScanClick: () -> Unit,
     onIdCardClick: () -> Unit,
     onOpenDocument: (Long) -> Unit,
+    onOpenNewSingleImport: (docId: Long, pageId: Long) -> Unit,
     onSettingsClick: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -125,11 +126,15 @@ fun HomeScreen(
                 isImporting = true
                 runCatching {
                     val docId = container.repository.createDocument(isIdCardMode = false)
-                    container.repository.addPagesFromGalleryUris(docId, uris)
-                    docId
-                }.onSuccess { docId ->
+                    val imported = container.repository.addPagesFromGalleryUris(docId, uris)
+                    docId to imported
+                }.onSuccess { (docId, imported) ->
                     isImporting = false
-                    onOpenDocument(docId)
+                    if (imported.size == 1) {
+                        onOpenNewSingleImport(docId, imported.first().id)
+                    } else {
+                        onOpenDocument(docId)
+                    }
                 }.onFailure { err ->
                     isImporting = false
                     Toast.makeText(context, "Import failed: ${err.message}", Toast.LENGTH_SHORT).show()

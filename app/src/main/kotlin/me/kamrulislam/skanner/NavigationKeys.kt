@@ -11,7 +11,12 @@ import kotlinx.serialization.Serializable
 @Serializable data class CropRoute(
     val docId: Long,
     val pageId: Long,
-    val goToEnhanceAfter: Boolean = true,
+    val isIdCardPreset: Boolean = false,
+    val fromCamera: Boolean = false,
+    val returnToCameraOnConfirm: Boolean = false,
+    val openEnhanceOnConfirm: Boolean = false,
+    val confirmLabel: String = "Confirm",
+    val showFinishBatchButton: Boolean = false,
 ) : NavKey
 @Serializable data class EnhanceRoute(
     val docId: Long,

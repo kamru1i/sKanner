@@ -32,6 +32,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -82,7 +83,13 @@ fun CropCornerScreen(
     container: AppContainer,
     docId: Long,
     pageId: Long,
+    isIdCardPreset: Boolean = false,
+    fromCamera: Boolean = false,
+    confirmLabel: String = "Confirm",
+    showFinishBatchButton: Boolean = false,
     onBack: () -> Unit,
+    onRetake: (() -> Unit)? = null,
+    onFinishBatch: (() -> Unit)? = null,
     onConfirmed: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -92,7 +99,9 @@ fun CropCornerScreen(
     val quadState = remember { mutableStateOf(NormalizedQuad.DEFAULT_INSET) }
     var quad by quadState
     var rotationSteps by remember { mutableIntStateOf(0) }
-    var preset by remember { mutableStateOf(AspectPreset.AUTO_TRUE) }
+    var preset by remember(isIdCardPreset) {
+        mutableStateOf(if (isIdCardPreset) AspectPreset.ID_CARD else AspectPreset.AUTO_TRUE)
+    }
     var isSaving by remember { mutableStateOf(false) }
     var activeHandle by remember { mutableStateOf<DragHandle?>(null) }
     var activePoint by remember { mutableStateOf<NormPoint?>(null) }
@@ -116,6 +125,36 @@ fun CropCornerScreen(
                     }
                 },
                 actions = {
+                    if (fromCamera && onRetake != null) {
+                        TextButton(
+                            enabled = !isSaving,
+                            onClick = onRetake,
+                        ) {
+                            Text("Retake")
+                        }
+                    }
+                    if (showFinishBatchButton && onFinishBatch != null) {
+                        OutlinedButton(
+                            enabled = !isSaving && previewBitmap != null,
+                            onClick = {
+                                scope.launch {
+                                    isSaving = true
+                                    runCatching {
+                                        container.repository.recropAndWarpPage(pageId, quad, rotationSteps, preset)
+                                    }.onSuccess {
+                                        isSaving = false
+                                        onFinishBatch()
+                                    }.onFailure { err ->
+                                        isSaving = false
+                                        Toast.makeText(context, "Warp failed: ${err.message}", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            modifier = Modifier.padding(end = 6.dp),
+                        ) {
+                            Text("Finish")
+                        }
+                    }
                     Button(
                         enabled = !isSaving && previewBitmap != null,
                         onClick = {
@@ -140,7 +179,7 @@ fun CropCornerScreen(
                             Icon(Icons.Rounded.Check, null, Modifier.size(18.dp))
                         }
                         Spacer(Modifier.width(4.dp))
-                        Text("Confirm")
+                        Text(confirmLabel)
                     }
                 },
             )

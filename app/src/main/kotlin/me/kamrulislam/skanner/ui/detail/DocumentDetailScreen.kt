@@ -102,7 +102,6 @@ fun DocumentDetailScreen(
     docId: Long,
     onBack: () -> Unit,
     onAddPagesViaCamera: (isIdCard: Boolean) -> Unit,
-    onCropPage: (pageId: Long) -> Unit,
     onEnhancePage: (pageId: Long) -> Unit,
 ) {
     val context = LocalContext.current
@@ -117,6 +116,7 @@ fun DocumentDetailScreen(
     var showMergeDialog by remember { mutableStateOf(false) }
     var mergeCandidates by remember { mutableStateOf<List<DocumentEntity>>(emptyList()) }
     var ocrPageTarget by remember { mutableStateOf<PageEntity?>(null) }
+    var deletePageTarget by remember { mutableStateOf<PageEntity?>(null) }
     var showFullDocOcrSheet by remember { mutableStateOf(false) }
     var exportOptions by remember(doc?.isIdCardMode) {
         mutableStateOf(
@@ -219,13 +219,12 @@ fun DocumentDetailScreen(
                         page = page,
                         index = index,
                         total = pages.size,
+                        isIdCardMode = doc?.isIdCardMode == true,
                         refreshKey = doc?.updatedAt ?: 0L,
                         onMoveLeft = { scope.launch { container.repository.swapPageOrders(pages, index, index - 1) } },
                         onMoveRight = { scope.launch { container.repository.swapPageOrders(pages, index, index + 1) } },
-                        onCrop = { onCropPage(page.id) },
-                        onEnhance = { onEnhancePage(page.id) },
-                        onOcr = { ocrPageTarget = page },
-                        onDelete = { scope.launch { container.repository.deletePage(page) } },
+                        onOpen = { onEnhancePage(page.id) },
+                        onDelete = { deletePageTarget = page },
                     )
                 }
             }
@@ -489,6 +488,27 @@ fun DocumentDetailScreen(
             onDismiss = { showFullDocOcrSheet = false },
         )
     }
+
+    deletePageTarget?.let { pageToDelete ->
+        AlertDialog(
+            onDismissRequest = { deletePageTarget = null },
+            title = { Text("Delete page ${pageToDelete.pageOrder + 1}?") },
+            text = { Text("This scanned page will be permanently removed.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deletePageTarget = null
+                        scope.launch { container.repository.deletePage(pageToDelete) }
+                    },
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletePageTarget = null }) { Text("Cancel") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -496,15 +516,19 @@ private fun PageCard(
     page: PageEntity,
     index: Int,
     total: Int,
+    isIdCardMode: Boolean,
     refreshKey: Long,
     onMoveLeft: () -> Unit,
     onMoveRight: () -> Unit,
-    onCrop: () -> Unit,
-    onEnhance: () -> Unit,
-    onOcr: () -> Unit,
+    onOpen: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val context = LocalContext.current
+    val badgeText = if (isIdCardMode && index < 2) {
+        if (index == 0) "Front" else "Back"
+    } else {
+        String.format("%02d", index + 1)
+    }
     Card(shape = RoundedCornerShape(14.dp)) {
         Column {
             Box(
@@ -512,12 +536,12 @@ private fun PageCard(
                     .fillMaxWidth()
                     .aspectRatio(0.75f)
                     .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .clickable(onClick = onEnhance),
+                    .clickable(onClick = onOpen),
             ) {
                 AsyncImage(
                     model = ImageRequest.Builder(context)
                         .data(File(page.renderedPath))
-                        .setParameter("ts", "${refreshKey}_${page.filterType}_${page.brightness}_${page.contrast}_${page.sharpness}_${page.cropPointsJson.hashCode()}")
+                        .setParameter("ts", "${refreshKey}_${page.filterType}_${page.brightness}_${page.contrast}_${page.sharpness}_${page.shadowClean}_${page.cropPointsJson.hashCode()}_${page.rotationDeg}")
                         .crossfade(true)
                         .build(),
                     contentDescription = "Page ${index + 1}",
@@ -530,35 +554,57 @@ private fun PageCard(
                     modifier = Modifier.align(Alignment.TopStart).padding(6.dp),
                 ) {
                     Text(
-                        "${index + 1}",
+                        badgeText,
                         color = Color.White,
                         style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                     )
                 }
+                if (page.ocrText.isNotBlank()) {
+                    Surface(
+                        color = Color(0xFF006A60).copy(alpha = 0.85f),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+                    ) {
+                        Text(
+                            "OCR",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
             }
+            // Clean CamScanner outer card footer: reorder arrows (if >1 page) + Delete
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 2.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = onMoveLeft, enabled = index > 0, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Move earlier", modifier = Modifier.size(18.dp))
+                if (total > 1) {
+                    Row {
+                        IconButton(onClick = onMoveLeft, enabled = index > 0, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Move earlier", modifier = Modifier.size(20.dp))
+                        }
+                        IconButton(onClick = onMoveRight, enabled = index < total - 1, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Move later", modifier = Modifier.size(20.dp))
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Tap to edit",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 6.dp),
+                    )
                 }
-                IconButton(onClick = onCrop, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Rounded.Crop, "Re-crop", modifier = Modifier.size(16.dp))
-                }
-                IconButton(onClick = onEnhance, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Rounded.Tune, "Filter", modifier = Modifier.size(16.dp))
-                }
-                IconButton(onClick = onOcr, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Rounded.TextFields, "OCR", modifier = Modifier.size(16.dp))
-                }
-                IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Rounded.Delete, "Delete", modifier = Modifier.size(16.dp))
-                }
-                IconButton(onClick = onMoveRight, enabled = index < total - 1, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Move later", modifier = Modifier.size(18.dp))
+                IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        Icons.Rounded.Delete,
+                        contentDescription = "Delete page",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
             }
         }

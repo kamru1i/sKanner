@@ -1,8 +1,5 @@
 package me.kamrulislam.skanner.ui.enhance
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.foundation.Image
@@ -10,6 +7,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,19 +24,24 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Compare
+import androidx.compose.material.icons.rounded.Crop
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -50,16 +54,24 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -74,11 +86,22 @@ import me.kamrulislam.skanner.cv.DocumentFilters
 import me.kamrulislam.skanner.cv.ExifBitmapLoader
 import me.kamrulislam.skanner.cv.FilterSettings
 import me.kamrulislam.skanner.cv.FilterType
+import me.kamrulislam.skanner.pdf.ShareHelper
 import me.kamrulislam.skanner.ui.ocr.OcrStudioSheet
+import me.kamrulislam.skanner.ui.theme.BlurRed
 import me.kamrulislam.skanner.ui.theme.SharpGreen
 import java.io.File
 import kotlin.math.roundToInt
 
+/**
+ * CamScanner-style All-in-One Full-Screen Page Viewer & Editor.
+ * Contains every editing tool directly inside the open photo view:
+ *   - In-place page switcher (< Page X / N >)
+ *   - Pinch-to-zoom & double-tap zoom preview + Hold: Original compare
+ *   - Filter carousel (Auto Scan, Clean Color, Magic Color, Lighten, Grayscale Pro, Crisp B&W, Original)
+ *   - 5-Tool Bottom Dock: Crop | Rotate | Adjust | OCR | Delete
+ *   - Top bar Share & Save
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EnhanceScreen(
@@ -86,38 +109,71 @@ fun EnhanceScreen(
     docId: Long,
     pageId: Long,
     onBack: () -> Unit,
+    onCropCurrentPage: (pageId: Long, isIdCard: Boolean) -> Unit,
+    onDocumentEmpty: () -> Unit,
     onDone: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    val doc by remember(docId) { container.repository.observeDocument(docId) }.collectAsState(initial = null)
+    val pages by remember(docId) { container.repository.observePages(docId) }.collectAsState(initial = emptyList())
+
+    var currentPageId by rememberSaveable(pageId) { mutableLongStateOf(pageId) }
+    val livePage by remember(currentPageId) {
+        container.repository.observePage(currentPageId)
+    }.collectAsState(initial = null)
+
+    val currentIndex = pages.indexOfFirst { it.id == currentPageId }
+
     var basePreview by remember { mutableStateOf<Bitmap?>(null) }
     var renderedPreview by remember { mutableStateOf<Bitmap?>(null) }
     var thumbnails by remember { mutableStateOf<Map<FilterType, Bitmap>>(emptyMap()) }
     var settings by remember { mutableStateOf(FilterSettings()) }
+    var savedSettings by remember { mutableStateOf(FilterSettings()) }
     var showSliders by remember { mutableStateOf(false) }
     var applyToAll by remember { mutableStateOf(false) }
     var holdingOriginal by remember { mutableStateOf(false) }
-    var isSaving by remember { mutableStateOf(false) }
+    var isBusy by remember { mutableStateOf(false) }
     var showOcrSheet by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
     var currentOcrText by remember { mutableStateOf("") }
 
-    LaunchedEffect(pageId) {
-        val page = container.repository.getPage(pageId) ?: return@LaunchedEffect
-        val loadedFilter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.TRUE_SCAN)
-        settings = FilterSettings(loadedFilter, page.brightness, page.contrast, page.sharpness, page.shadowClean)
+    // Pinch-to-zoom & pan state
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
+    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
+        val nextScale = (zoomScale * zoomChange).coerceIn(1f, 4f)
+        zoomScale = nextScale
+        panOffset = if (nextScale <= 1.02f) {
+            Offset.Zero
+        } else {
+            panOffset + panChange
+        }
+    }
+
+    // Reload preview & thumbnails whenever page changes OR after Crop/Rotate modifies the page
+    val reloadKey = "${currentPageId}_${livePage?.cropPointsJson.orEmpty()}_${livePage?.rotationDeg ?: -1}"
+    LaunchedEffect(reloadKey) {
+        val page = container.repository.getPage(currentPageId) ?: return@LaunchedEffect
+        val loadedFilter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.AUTO_ENHANCE)
+        val initial = FilterSettings(loadedFilter, page.brightness, page.contrast, page.sharpness, page.shadowClean)
+        settings = initial
+        savedSettings = initial
         currentOcrText = page.ocrText
+        zoomScale = 1f
+        panOffset = Offset.Zero
 
         val preview = withContext(Dispatchers.IO) {
             ExifBitmapLoader.loadUprightBitmap(File(page.warpedPath), maxLongEdge = 1100)
         }
         basePreview = preview
+        renderedPreview = null
 
-        // Generate preset thumbnails quickly in background
         val thumbSource = ExifBitmapLoader.downscaleForPreview(preview, 180)
         val generated = withContext(Dispatchers.Default) {
             FilterType.entries.associateWith { f ->
-                DocumentFilters.apply(thumbSource, FilterSettings(filterType = f))
+                DocumentFilters.apply(thumbSource, FilterSettings(filterType = f, shadowClean = page.shadowClean))
             }
         }
         thumbnails = generated
@@ -126,16 +182,69 @@ fun EnhanceScreen(
     // Re-render live preview smoothly whenever filter or sliders change
     LaunchedEffect(basePreview, settings) {
         val src = basePreview ?: return@LaunchedEffect
-        delay(45)
+        delay(40)
         renderedPreview = withContext(Dispatchers.Default) {
             runCatching { DocumentFilters.apply(src, settings) }.getOrElse { src }
+        }
+    }
+
+    suspend fun flushCurrentFilterIfDirty() {
+        if (settings != savedSettings) {
+            runCatching {
+                container.repository.applyFilterToPage(currentPageId, settings)
+                savedSettings = settings
+            }
+        }
+    }
+
+    fun switchToPage(targetId: Long) {
+        if (targetId == currentPageId || isBusy) return
+        scope.launch {
+            isBusy = true
+            flushCurrentFilterIfDirty()
+            currentPageId = targetId
+            isBusy = false
         }
     }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Enhance Scan") },
+                title = {
+                    if (pages.size > 1 && currentIndex >= 0) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                enabled = currentIndex > 0 && !isBusy,
+                                onClick = { switchToPage(pages[currentIndex - 1].id) },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Previous page")
+                            }
+                            Text(
+                                text = if (doc?.isIdCardMode == true && currentIndex < 2) {
+                                    if (currentIndex == 0) "Front (1/${pages.size})" else "Back (2/${pages.size})"
+                                } else {
+                                    "Page ${currentIndex + 1}/${pages.size}"
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            IconButton(
+                                enabled = currentIndex < pages.size - 1 && !isBusy,
+                                onClick = { switchToPage(pages[currentIndex + 1].id) },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Next page")
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = doc?.title ?: "Edit Scan",
+                            maxLines = 1,
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back")
@@ -143,40 +252,47 @@ fun EnhanceScreen(
                 },
                 actions = {
                     IconButton(
-                        enabled = !isSaving && basePreview != null,
+                        enabled = !isBusy && livePage != null,
                         onClick = {
                             scope.launch {
-                                runCatching { container.repository.applyFilterToPage(pageId, settings) }
-                                showOcrSheet = true
+                                isBusy = true
+                                flushCurrentFilterIfDirty()
+                                val p = container.repository.getPage(currentPageId)
+                                isBusy = false
+                                if (p != null) {
+                                    val f = File(p.renderedPath)
+                                    if (f.exists()) ShareHelper.shareJpegs(context, listOf(f), doc?.title ?: "sKanner")
+                                }
                             }
                         },
                     ) {
-                        Icon(Icons.Rounded.TextFields, "OCR Studio (বাংলা + EN)")
+                        Icon(Icons.Rounded.Share, "Share page")
                     }
 
                     Button(
-                        enabled = !isSaving && basePreview != null,
+                        enabled = !isBusy && basePreview != null,
                         onClick = {
                             scope.launch {
-                                isSaving = true
+                                isBusy = true
                                 runCatching {
                                     if (applyToAll) {
                                         container.repository.applyFilterToAllPages(docId, settings)
                                     } else {
-                                        container.repository.applyFilterToPage(pageId, settings)
+                                        container.repository.applyFilterToPage(currentPageId, settings)
                                     }
+                                    savedSettings = settings
                                 }.onSuccess {
-                                    isSaving = false
+                                    isBusy = false
                                     onDone()
                                 }.onFailure { err ->
-                                    isSaving = false
+                                    isBusy = false
                                     Toast.makeText(context, "Save failed: ${err.message}", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         },
                         modifier = Modifier.padding(end = 8.dp),
                     ) {
-                        if (isSaving) CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                        if (isBusy) CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
                         else Icon(Icons.Rounded.Check, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Save")
@@ -190,15 +306,22 @@ fun EnhanceScreen(
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surface)
                     .navigationBarsPadding()
-                    .padding(vertical = 8.dp),
+                    .padding(top = 6.dp, bottom = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (showSliders) {
                     Column(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Text("Shadow Clean (${settings.shadowClean.roundToInt()}%)", style = MaterialTheme.typography.labelSmall, color = SharpGreen, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Shadow Clean (${settings.shadowClean.roundToInt()}%)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SharpGreen,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                         Slider(
                             value = settings.shadowClean,
                             valueRange = 0f..100f,
@@ -233,7 +356,7 @@ fun EnhanceScreen(
                     }
                 }
 
-                // Filter carousel
+                // Filter Preset Strip
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -249,7 +372,7 @@ fun EnhanceScreen(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(width = 64.dp, height = 80.dp)
+                                    .size(width = 58.dp, height = 72.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant)
                                     .border(
@@ -267,7 +390,7 @@ fun EnhanceScreen(
                                     )
                                 }
                             }
-                            Spacer(Modifier.height(4.dp))
+                            Spacer(Modifier.height(3.dp))
                             Text(
                                 text = filter.displayName,
                                 style = MaterialTheme.typography.labelSmall,
@@ -278,38 +401,69 @@ fun EnhanceScreen(
                     }
                 }
 
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                // CamScanner-style 5-Tool Bottom Dock: Crop | Rotate | Adjust | OCR | Delete
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TextButton(onClick = { showSliders = !showSliders }) {
-                        Icon(Icons.Rounded.Tune, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (showSliders) "Hide Sliders" else "Fine-Tune")
-                    }
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.pointerInput(Unit) {
-                            detectTapGestures(
-                                onPress = {
-                                    holdingOriginal = true
-                                    tryAwaitRelease()
-                                    holdingOriginal = false
-                                },
-                            )
+                    EditorDockItem(
+                        icon = Icons.Rounded.Crop,
+                        label = "Crop",
+                        enabled = !isBusy && basePreview != null,
+                        onClick = {
+                            scope.launch {
+                                isBusy = true
+                                flushCurrentFilterIfDirty()
+                                isBusy = false
+                                onCropCurrentPage(currentPageId, doc?.isIdCardMode == true)
+                            }
                         },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(Icons.Rounded.Compare, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (holdingOriginal) "Showing Original" else "Hold: Original", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
+                    )
+                    EditorDockItem(
+                        icon = Icons.AutoMirrored.Rounded.RotateRight,
+                        label = "Rotate",
+                        enabled = !isBusy && basePreview != null,
+                        onClick = {
+                            scope.launch {
+                                isBusy = true
+                                flushCurrentFilterIfDirty()
+                                runCatching { container.repository.rotatePage90Clockwise(currentPageId) }
+                                    .onFailure { Toast.makeText(context, "Rotate failed: ${it.message}", Toast.LENGTH_SHORT).show() }
+                                isBusy = false
+                            }
+                        },
+                    )
+                    EditorDockItem(
+                        icon = Icons.Rounded.Tune,
+                        label = "Adjust",
+                        selected = showSliders,
+                        onClick = { showSliders = !showSliders },
+                    )
+                    EditorDockItem(
+                        icon = Icons.Rounded.TextFields,
+                        label = "OCR",
+                        enabled = !isBusy && basePreview != null,
+                        onClick = {
+                            scope.launch {
+                                isBusy = true
+                                flushCurrentFilterIfDirty()
+                                isBusy = false
+                                showOcrSheet = true
+                            }
+                        },
+                    )
+                    EditorDockItem(
+                        icon = Icons.Rounded.Delete,
+                        label = "Delete",
+                        tint = BlurRed,
+                        enabled = !isBusy && livePage != null,
+                        onClick = { showDeleteConfirm = true },
+                    )
                 }
             }
         },
@@ -320,6 +474,7 @@ fun EnhanceScreen(
                 .fillMaxSize()
                 .padding(padding)
                 .background(Color(0xFF101314))
+                .clipToBounds()
                 .padding(12.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -330,8 +485,60 @@ fun EnhanceScreen(
                     bitmap = displayBmp.asImageBitmap(),
                     contentDescription = "Enhanced scan preview",
                     contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .transformable(state = transformState)
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (zoomScale > 1.2f) {
+                                        zoomScale = 1f
+                                        panOffset = Offset.Zero
+                                    } else {
+                                        zoomScale = 2.4f
+                                    }
+                                },
+                            )
+                        }
+                        .graphicsLayer {
+                            scaleX = zoomScale
+                            scaleY = zoomScale
+                            translationX = panOffset.x
+                            translationY = panOffset.y
+                        },
                 )
+
+                // Floating Hold: Original compare pill
+                Surface(
+                    color = Color.Black.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp)
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onPress = {
+                                    holdingOriginal = true
+                                    tryAwaitRelease()
+                                    holdingOriginal = false
+                                },
+                            )
+                        },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Rounded.Compare, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (holdingOriginal) "Original" else "Hold: Original",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
             }
         }
     }
@@ -343,7 +550,7 @@ fun EnhanceScreen(
             initialText = currentOcrText,
             onRunOcr = { mode, key ->
                 val extracted = container.repository.runOcrOnPage(
-                    pageId = pageId,
+                    pageId = currentPageId,
                     mode = mode,
                     geminiApiKey = key,
                     autoRenameIfDefault = true,
@@ -353,9 +560,76 @@ fun EnhanceScreen(
             },
             onSaveText = { edited ->
                 currentOcrText = edited
-                container.repository.updatePageOcrText(pageId, edited)
+                container.repository.updatePageOcrText(currentPageId, edited)
             },
             onDismiss = { showOcrSheet = false },
+        )
+    }
+
+    if (showDeleteConfirm) {
+        val target = livePage
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text("Delete this page?") },
+            text = { Text("This scanned page will be permanently removed from this document.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteConfirm = false
+                        if (target != null) {
+                            scope.launch {
+                                val others = pages.filter { it.id != target.id }
+                                container.repository.deletePage(target)
+                                if (others.isNotEmpty()) {
+                                    val fallback = others.getOrNull(currentIndex.coerceAtMost(others.lastIndex)) ?: others.first()
+                                    currentPageId = fallback.id
+                                } else {
+                                    container.repository.deleteDocument(docId)
+                                    onDocumentEmpty()
+                                }
+                            }
+                        }
+                    },
+                ) {
+                    Text("Delete", color = BlurRed, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun EditorDockItem(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean = false,
+    enabled: Boolean = true,
+    tint: Color? = null,
+    onClick: () -> Unit,
+) {
+    val activeColor = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+        selected -> SharpGreen
+        tint != null -> tint
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Icon(icon, contentDescription = label, tint = activeColor, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            color = activeColor,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
         )
     }
 }

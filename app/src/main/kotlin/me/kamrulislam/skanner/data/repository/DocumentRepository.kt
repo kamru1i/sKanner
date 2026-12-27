@@ -280,6 +280,47 @@ class DocumentRepository(
         }
     }
 
+    /**
+     * Rotates a page 90° clockwise non-destructively (updates raw, crop quad, warped, and rendered).
+     */
+    suspend fun rotatePage90Clockwise(pageId: Long): PageEntity = withContext(Dispatchers.Default) {
+        val page = dao.getPage(pageId) ?: error("Page $pageId not found")
+        val rawRotated = ExifBitmapLoader.rotateBitmap90(
+            ExifBitmapLoader.loadUprightBitmap(File(page.rawPath), maxLongEdge = 3200),
+        )
+        try {
+            storage.saveBitmapAsJpeg(rawRotated, File(page.rawPath), quality = 94)
+        } finally {
+            rawRotated.recycle()
+        }
+
+        val warpedRotated = ExifBitmapLoader.rotateBitmap90(
+            ExifBitmapLoader.loadUprightBitmap(File(page.warpedPath), maxLongEdge = 3200),
+        )
+        try {
+            storage.saveBitmapAsJpeg(warpedRotated, File(page.warpedPath), quality = 94)
+            val filter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.AUTO_ENHANCE)
+            val settings = FilterSettings(filter, page.brightness, page.contrast, page.sharpness, page.shadowClean)
+            val rendered = DocumentFilters.apply(warpedRotated, settings)
+            try {
+                storage.saveBitmapAsJpeg(rendered, File(page.renderedPath), quality = 90)
+            } finally {
+                rendered.recycle()
+            }
+        } finally {
+            warpedRotated.recycle()
+        }
+
+        val rotatedQuad = NormalizedQuad.fromJson(page.cropPointsJson).rotate90Clockwise()
+        val updated = page.copy(
+            cropPointsJson = rotatedQuad.toJson(),
+            rotationDeg = (page.rotationDeg + 90) % 360,
+        )
+        dao.updatePage(updated)
+        dao.refreshDocumentSummary(page.documentId)
+        updated
+    }
+
     suspend fun applyFilterToPage(pageId: Long, settings: FilterSettings): PageEntity =
         withContext(Dispatchers.Default) {
             val page = dao.getPage(pageId) ?: error("Page $pageId not found")

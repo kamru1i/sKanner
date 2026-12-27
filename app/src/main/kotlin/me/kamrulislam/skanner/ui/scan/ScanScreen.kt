@@ -65,6 +65,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,6 +84,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import me.kamrulislam.skanner.AppContainer
 import me.kamrulislam.skanner.camera.DocumentFrameAnalyzer
@@ -97,7 +99,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
-private enum class ScanMode(val label: String) {
+enum class ScanMode(val label: String) {
     SINGLE("Single"),
     BATCH("Batch"),
     ID_CARD("ID Card"),
@@ -109,7 +111,7 @@ fun ScanScreen(
     existingDocId: Long?,
     initialIdCardMode: Boolean,
     onBack: () -> Unit,
-    onSingleCaptured: (docId: Long, pageId: Long) -> Unit,
+    onPageCaptured: (docId: Long, pageId: Long, mode: ScanMode, newPageCount: Int) -> Unit,
     onFinishBatch: (docId: Long) -> Unit,
 ) {
     val context = LocalContext.current
@@ -167,18 +169,23 @@ fun ScanScreen(
     val tiltState by remember { tiltMonitor.observeTilt(levelThresholdDeg = 4.0f) }
         .collectAsState(initial = me.kamrulislam.skanner.camera.TiltState())
 
-    var mode by remember {
+    var modeName by rememberSaveable(initialIdCardMode, existingDocId) {
         mutableStateOf(
             when {
-                initialIdCardMode -> ScanMode.ID_CARD
-                existingDocId != null -> ScanMode.BATCH
-                else -> ScanMode.SINGLE
+                initialIdCardMode -> ScanMode.ID_CARD.name
+                existingDocId != null -> ScanMode.BATCH.name
+                else -> ScanMode.SINGLE.name
             },
         )
     }
-    var activeDocId by remember { mutableStateOf(existingDocId) }
-    var batchCount by remember { mutableIntStateOf(0) }
-    var idCardSide by remember { mutableIntStateOf(0) } // 0 = Front, 1 = Back
+    val mode = runCatching { ScanMode.valueOf(modeName) }.getOrDefault(ScanMode.SINGLE)
+    var activeDocId by rememberSaveable(existingDocId) { mutableLongStateOf(existingDocId ?: -1L) }
+
+    val docPages by remember(activeDocId) {
+        if (activeDocId > 0L) container.repository.observePages(activeDocId) else flowOf(emptyList())
+    }.collectAsState(initial = emptyList())
+    val batchCount = docPages.size
+    val idCardSide = if (batchCount == 0) 0 else 1 // 0 = Front, 1 = Back
 
     var selectedZoom by remember { mutableFloatStateOf(1.5f) } // Flat-field smart default
     var torchEnabled by remember { mutableStateOf(false) }
@@ -289,9 +296,13 @@ fun ScanScreen(
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                     scope.launch {
                         runCatching {
-                            val docId = activeDocId ?: container.repository.createDocument(
-                                isIdCardMode = mode == ScanMode.ID_CARD,
-                            ).also { activeDocId = it }
+                            val docId = if (activeDocId > 0L) {
+                                activeDocId
+                            } else {
+                                container.repository.createDocument(
+                                    isIdCardMode = mode == ScanMode.ID_CARD,
+                                ).also { activeDocId = it }
+                            }
 
                             val preset = if (mode == ScanMode.ID_CARD) AspectPreset.ID_CARD else AspectPreset.AUTO_TRUE
                             val page = container.repository.addPageFromCaptureFile(
@@ -302,26 +313,13 @@ fun ScanScreen(
                                 preset = preset,
                                 autoWarpNow = true,
                             )
-                            docId to page.id
-                        }.onSuccess { (docId, pageId) ->
+                            val newCount = container.repository.getPages(docId).size
+                            Triple(docId, page.id, newCount)
+                        }.onSuccess { (docId, pageId, newCount) ->
                             isCapturing = false
                             analyzer.resetStability()
-                            when (mode) {
-                                ScanMode.SINGLE -> onSingleCaptured(docId, pageId)
-                                ScanMode.BATCH -> {
-                                    batchCount++
-                                    Toast.makeText(context, "Captured page $batchCount", Toast.LENGTH_SHORT).show()
-                                }
-                                ScanMode.ID_CARD -> {
-                                    batchCount++
-                                    if (idCardSide == 0) {
-                                        idCardSide = 1
-                                        Toast.makeText(context, "Front saved! Now scan BACK side.", Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        onFinishBatch(docId)
-                                    }
-                                }
-                            }
+                            // Immediately open 4-corner resize/crop screen for Single, Batch, AND ID Card modes!
+                            onPageCaptured(docId, pageId, mode, newCount)
                         }.onFailure { err ->
                             isCapturing = false
                             Toast.makeText(context, "Capture save failed: ${err.message}", Toast.LENGTH_SHORT).show()
@@ -582,8 +580,7 @@ fun ScanScreen(
                     FilterChip(
                         selected = mode == m,
                         onClick = {
-                            mode = m
-                            idCardSide = 0
+                            modeName = m.name
                         },
                         label = { Text(m.label) },
                         colors = FilterChipDefaults.filterChipColors(
@@ -625,12 +622,11 @@ fun ScanScreen(
                 }
 
                 Box(modifier = Modifier.width(88.dp), contentAlignment = Alignment.Center) {
-                    val docId = activeDocId
-                    if (mode == ScanMode.BATCH && batchCount > 0 && docId != null) {
+                    if (mode == ScanMode.BATCH && batchCount > 0 && activeDocId > 0L) {
                         Surface(
                             color = SharpGreen,
                             shape = RoundedCornerShape(18.dp),
-                            modifier = Modifier.clickable { onFinishBatch(docId) },
+                            modifier = Modifier.clickable { onFinishBatch(activeDocId) },
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
