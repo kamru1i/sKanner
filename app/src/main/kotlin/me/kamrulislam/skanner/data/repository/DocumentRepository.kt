@@ -157,7 +157,7 @@ class DocumentRepository(
         liveQuadHint: NormalizedQuad? = null,
         cornerRatioHint: Double = 1.0,
         preset: AspectPreset = AspectPreset.AUTO_TRUE,
-        defaultFilter: FilterType = FilterType.TRUE_SCAN,
+        defaultFilter: FilterType = FilterType.AUTO_ENHANCE,
         autoWarpNow: Boolean = true,
     ): PageEntity = withContext(Dispatchers.Default) {
         val tag = UUID.randomUUID().toString().take(8)
@@ -203,7 +203,7 @@ class DocumentRepository(
                 renderedPath = renderedFile.absolutePath,
                 cropPointsJson = quad.toJson(),
                 filterType = defaultFilter.name,
-                shadowClean = 82f,
+                shadowClean = 80f,
             )
             val newId = dao.insertPage(entity)
             dao.refreshDocumentSummary(docId)
@@ -216,7 +216,7 @@ class DocumentRepository(
     suspend fun addPagesFromGalleryUris(
         docId: Long,
         uris: List<Uri>,
-        defaultFilter: FilterType = FilterType.TRUE_SCAN,
+        defaultFilter: FilterType = FilterType.AUTO_ENHANCE,
     ): List<PageEntity> = withContext(Dispatchers.Default) {
         uris.map { uri ->
             val temp = storage.createTempCaptureFile()
@@ -256,7 +256,7 @@ class DocumentRepository(
             val warped = PerspectiveWarper.warp(base, workingQuad, preset, maxLongEdge = 3200)
             try {
                 storage.saveBitmapAsJpeg(warped, File(page.warpedPath), quality = 94)
-                val filter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.TRUE_SCAN)
+                val filter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.AUTO_ENHANCE)
                 val settings = FilterSettings(filter, page.brightness, page.contrast, page.sharpness, page.shadowClean)
                 val rendered = DocumentFilters.apply(warped, settings)
                 try {

@@ -15,35 +15,47 @@ import kotlin.math.min
 import kotlin.math.pow
 
 enum class FilterType(val displayName: String) {
-    TRUE_SCAN("True Scan"),
+    AUTO_ENHANCE("Auto Scan"),
+    TRUE_SCAN("Clean Color"),
     MAGIC_COLOR("Magic Color"),
-    AUTO_ENHANCE("Auto Enhance"),
-    CRISP_BW("Crisp B&W"),
-    GRAYSCALE_PRO("Grayscale Pro"),
     LIGHTEN("Lighten"),
+    GRAYSCALE_PRO("Grayscale Pro"),
+    CRISP_BW("Crisp B&W"),
     ORIGINAL("Original"),
 }
 
 data class FilterSettings(
-    val filterType: FilterType = FilterType.TRUE_SCAN,
+    val filterType: FilterType = FilterType.AUTO_ENHANCE,
     val brightness: Float = 0f,    // -50f .. +50f
     val contrast: Float = 1.0f,    // 0.5f .. 2.0f
-    val sharpness: Float = 35f,    // 0f .. 100f
-    val shadowClean: Float = 82f,  // 0f .. 100f (controls shadow-to-#FFFFFF wipe strength)
+    val sharpness: Float = 28f,    // 0f .. 100f
+    val shadowClean: Float = 80f,  // 0f .. 100f
 )
 
 /**
- * Non-destructive flatbed-grade document enhancement engine powered by OpenCV.
+ * Commercial-grade ratio-preserving illumination & smart document enhancement engine.
  *
- * Key upgrades over basic dilation shadow removal:
- *  - Edge-preserving median paper-surface estimation (eliminates dark shadow outline bands
- *    caused by bright-pixel bleed across sharp phone/hand shadows).
- *  - Local LAB A/B chroma background neutralization (removes warm yellow bulb casts and cool
- *    blue shadow tints so blank paper snaps cleanly to pure #FFFFFF while blue pen signatures,
- *    red official stamps, and embedded photos keep authentic color).
- *  - Smooth Hermite S-curve LUT (anti-aliased flatbed-scanner edges instead of jagged 1-bit B&W).
+ * Key principles (eliminates photo bleaching, colored-card desaturation, and jagged halos):
+ *  1. Broad Foreground-Excluded Illumination Field: Estimates the coarse ambient lighting map
+ *     on V = max(R, G, B) while excluding dark foreground photos/logos/chips via a wide upper
+ *     substrate envelope — so portrait faces and EMV chips are NEVER bleached.
+ *  2. Ratio-Preserving Scalar RGB Gain: Multiplies R, G, and B by the SAME smooth lighting gain
+ *     map pow(targetLit / illum, strength). Every pixel's R:G:B ratio stays 100% intact (mint-green
+ *     ID cards stay authentic mint-green; red stamps & blue ink stay true-to-life).
+ *  3. Substrate Color Auto-Detection: Measures bright-region HSV saturation to distinguish white
+ *     office paper (applies gentle global white-balance + paper S-curve) from colored ID cards,
+ *     certificates, and photo docs (preserves rich original substrate tones without bleaching).
+ *  4. Single-Pass Noise-Gated Smart Sharpen: Only sharpens actual edges (|src - blur| >= 5),
+ *     leaving smooth card textures, faces, and CMOS noise completely clean.
  */
 object DocumentFilters {
+
+    private data class SubstrateState(
+        val medianSat: Double,
+        val meanR: Double,
+        val meanG: Double,
+        val meanB: Double,
+    )
 
     fun apply(source: Bitmap, settings: FilterSettings): Bitmap {
         val result = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
@@ -54,12 +66,12 @@ object DocumentFilters {
                 Mat().use { filtered ->
                     when (settings.filterType) {
                         FilterType.ORIGINAL -> rgb.copyTo(filtered)
-                        FilterType.TRUE_SCAN -> applyTrueScan(rgb, filtered, settings.shadowClean)
+                        FilterType.AUTO_ENHANCE -> applyAutoScan(rgb, filtered, settings.shadowClean)
+                        FilterType.TRUE_SCAN -> applyCleanColor(rgb, filtered, settings.shadowClean)
                         FilterType.MAGIC_COLOR -> applyMagicColor(rgb, filtered, settings.shadowClean)
-                        FilterType.AUTO_ENHANCE -> applyAutoEnhance(rgb, filtered, settings.shadowClean)
-                        FilterType.CRISP_BW -> applyCrispBw(rgb, filtered)
+                        FilterType.LIGHTEN -> applyLighten(rgb, filtered, settings.shadowClean)
                         FilterType.GRAYSCALE_PRO -> applyGrayscalePro(rgb, filtered, settings.shadowClean)
-                        FilterType.LIGHTEN -> applyLighten(rgb, filtered)
+                        FilterType.CRISP_BW -> applyCrispBw(rgb, filtered, settings.shadowClean)
                     }
 
                     // User brightness / contrast adjustments
@@ -72,10 +84,13 @@ object DocumentFilters {
                         )
                     }
 
-                    // User unsharp mask
-                    val sharpAmount = (settings.sharpness / 100.0) * 1.1
-                    if (sharpAmount > 0.04) {
-                        applyUnsharp(filtered, sharpAmount, sigma = 1.0)
+                    // Single-pass noise-gated smart sharpen (never triple-sharpen JPEGs)
+                    val sharpStrength = (settings.sharpness / 100.0).coerceIn(0.0, 1.0)
+                    if (settings.filterType != FilterType.ORIGINAL &&
+                        settings.filterType != FilterType.CRISP_BW &&
+                        sharpStrength > 0.05
+                    ) {
+                        applyNoiseGatedSharpen(filtered, amount = sharpStrength * 0.90)
                     }
 
                     Mat().use { outRgba ->
@@ -89,179 +104,163 @@ object DocumentFilters {
     }
 
     /**
-     * Edge-preserving paper illumination normalization on the LAB L-channel (CV_8UC1).
-     * Downscales to ~520px long edge, bridges thin dark strokes with a small MORPH_CLOSE(7x7),
-     * runs medianBlur(25) to erase text while preserving sharp shadow boundaries (no bright bleed),
-     * lightly smooths with GaussianBlur(9x9), upscales with INTER_CUBIC, and divides L by bgL.
+     * Estimates a smooth, foreground-excluded ambient illumination field (`CV_8UC1`) matching
+     * [vChannel]'s dimensions using a coarse ~96px grid. Dark objects (faces, hair, chips, logos)
+     * fall below `0.74 * upperEnv` and are replaced by `upperEnv`, while gradual cast shadows stay
+     * represented in the lighting map so they lift cleanly without bleaching foreground content.
      */
-    internal fun estimatePaperIlluminationOnL(lChannel: Mat, dstNormL: Mat) {
-        val fullSize = lChannel.size()
+    private fun estimateSmoothIlluminationField(vChannel: Mat, dstIllumFull: Mat) {
+        val fullSize = vChannel.size()
         val longEdge = max(fullSize.width, fullSize.height)
-        val scale = (520.0 / longEdge).coerceAtMost(1.0)
-        val smallW = max(16.0, fullSize.width * scale)
-        val smallH = max(16.0, fullSize.height * scale)
+        val scale = (96.0 / longEdge).coerceAtMost(1.0)
+        val smallW = max(24.0, fullSize.width * scale)
+        val smallH = max(24.0, fullSize.height * scale)
         val smallSize = Size(smallW, smallH)
+        val minSmall = min(smallW, smallH)
 
-        val closeDim = safeOddKernel(min(smallW, smallH), preferred = 7, maxVal = 9)
-        val medianK = safeOddKernel(min(smallW, smallH), preferred = 25, maxVal = 31)
-        val gaussK = safeOddKernel(min(smallW, smallH), preferred = 9, maxVal = 11)
+        val upperDilateK = safeOddKernel(minSmall, preferred = 29, maxRatio = 0.85, maxCap = 31)
+        val upperGaussK = safeOddKernel(minSmall, preferred = 21, maxRatio = 0.75, maxCap = 23)
+        val closeK = safeOddKernel(minSmall, preferred = 7, maxRatio = 0.45, maxCap = 9)
+        val maskDilateK = safeOddKernel(minSmall, preferred = 5, maxRatio = 0.35, maxCap = 7)
+        val finalGaussK = safeOddKernel(minSmall, preferred = 17, maxRatio = 0.65, maxCap = 19)
+
+        val upperKernel = Imgproc.getStructuringElement(
+            Imgproc.MORPH_ELLIPSE,
+            Size(upperDilateK.toDouble(), upperDilateK.toDouble()),
+        )
         val closeKernel = Imgproc.getStructuringElement(
             Imgproc.MORPH_ELLIPSE,
-            Size(closeDim.toDouble(), closeDim.toDouble()),
+            Size(closeK.toDouble(), closeK.toDouble()),
         )
+        val maskKernel = Imgproc.getStructuringElement(
+            Imgproc.MORPH_ELLIPSE,
+            Size(maskDilateK.toDouble(), maskDilateK.toDouble()),
+        )
+
         try {
-            Mat().use { small ->
-                Imgproc.resize(lChannel, small, smallSize, 0.0, 0.0, Imgproc.INTER_AREA)
-                Mat().use { bridged ->
-                    // Small closing fills narrow ink strokes before median surface estimation
-                    Imgproc.morphologyEx(small, bridged, Imgproc.MORPH_CLOSE, closeKernel)
-                    Mat().use { medianBg ->
-                        Imgproc.medianBlur(bridged, medianBg, medianK)
-                        Mat().use { bgSmall ->
-                            Imgproc.GaussianBlur(
-                                medianBg,
-                                bgSmall,
-                                Size(gaussK.toDouble(), gaussK.toDouble()),
-                                0.0,
-                            )
-                            // Guard against dividing near-zero black border pixels
-                            Core.max(bgSmall, Scalar(24.0), bgSmall)
-                            Mat().use { bgFull ->
-                                Imgproc.resize(bgSmall, bgFull, fullSize, 0.0, 0.0, Imgproc.INTER_CUBIC)
-                                Core.divide(lChannel, bgFull, dstNormL, 255.0)
+            Mat().use { smallV ->
+                Imgproc.resize(vChannel, smallV, smallSize, 0.0, 0.0, Imgproc.INTER_AREA)
+                Mat().use { upperDilated ->
+                    Mat().use { upperEnv ->
+                        Imgproc.dilate(smallV, upperDilated, upperKernel)
+                        Imgproc.GaussianBlur(
+                            upperDilated,
+                            upperEnv,
+                            Size(upperGaussK.toDouble(), upperGaussK.toDouble()),
+                            0.0,
+                        )
+                        Mat().use { closedV ->
+                            Imgproc.morphologyEx(smallV, closedV, Imgproc.MORPH_CLOSE, closeKernel)
+                            // Exclude dark foreground objects (closedV < 0.74 * upperEnv)
+                            Mat().use { threshFloat ->
+                                Mat().use { upperF ->
+                                    Mat().use { closedF ->
+                                        Mat().use { fgMaskF ->
+                                            Mat().use { fgMask ->
+                                                upperEnv.convertTo(upperF, CvType.CV_32FC1)
+                                                closedV.convertTo(closedF, CvType.CV_32FC1)
+                                                Core.multiply(upperF, Scalar(0.74), threshFloat)
+                                                Core.compare(closedF, threshFloat, fgMask, Core.CMP_LT)
+                                                Imgproc.dilate(fgMask, fgMask, maskKernel)
+
+                                                Mat().use { filled ->
+                                                    closedV.copyTo(filled)
+                                                    upperEnv.copyTo(filled, fgMask)
+                                                    Mat().use { smooth ->
+                                                        Imgproc.GaussianBlur(
+                                                            filled,
+                                                            smooth,
+                                                            Size(finalGaussK.toDouble(), finalGaussK.toDouble()),
+                                                            0.0,
+                                                        )
+                                                        Core.max(smooth, Scalar(38.0), smooth)
+                                                        Imgproc.resize(
+                                                            smooth,
+                                                            dstIllumFull,
+                                                            fullSize,
+                                                            0.0,
+                                                            0.0,
+                                                            Imgproc.INTER_CUBIC,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         } finally {
+            upperKernel.release()
             closeKernel.release()
+            maskKernel.release()
         }
     }
 
     /**
-     * Removes local yellow bulb casts and cool shadow tints across blank paper using pure OpenCV ops.
-     * Produces neutral-centered `cleanA` / `cleanB` (128 = neutral gray/white) and `chromaDelta`
-     * (sum of |A - bgA| + |B - bgB|) so colored inks/stamps remain easily separable from paper.
+     * Photo- and stamp-safe illumination normalization on a single channel (reused by OcrPreprocessor).
      */
-    private fun neutralizePaperChroma(
-        aChannel: Mat,
-        bChannel: Mat,
-        cleanA: Mat,
-        cleanB: Mat,
-        chromaDelta: Mat,
-    ) {
-        val fullSize = aChannel.size()
-        val longEdge = max(fullSize.width, fullSize.height)
-        val scale = (260.0 / longEdge).coerceAtMost(1.0)
-        val smallW = max(16.0, fullSize.width * scale)
-        val smallH = max(16.0, fullSize.height * scale)
-        val smallSize = Size(smallW, smallH)
-
-        val medianK = safeOddKernel(min(smallW, smallH), preferred = 21, maxVal = 25)
-        val gaussK = safeOddKernel(min(smallW, smallH), preferred = 9, maxVal = 11)
-
-        Mat().use { bgA ->
-            Mat().use { bgB ->
-                estimateChromaSurface(aChannel, bgA, fullSize, smallSize, medianK, gaussK)
-                estimateChromaSurface(bChannel, bgB, fullSize, smallSize, medianK, gaussK)
-
-                // clean = clamp(channel - bg + 128, 0..255) computed cleanly in CV_16S
-                subtractShift128(aChannel, bgA, cleanA)
-                subtractShift128(bChannel, bgB, cleanB)
-
-                Mat().use { diffA ->
-                    Mat().use { diffB ->
-                        Core.absdiff(aChannel, bgA, diffA)
-                        Core.absdiff(bChannel, bgB, diffB)
-                        Core.add(diffA, diffB, chromaDelta)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun estimateChromaSurface(
-        src: Mat,
-        dstFull: Mat,
-        fullSize: Size,
-        smallSize: Size,
-        medianK: Int,
-        gaussK: Int,
-    ) {
-        Mat().use { small ->
-            Imgproc.resize(src, small, smallSize, 0.0, 0.0, Imgproc.INTER_AREA)
-            Mat().use { med ->
-                Imgproc.medianBlur(small, med, medianK)
-                Mat().use { smooth ->
-                    Imgproc.GaussianBlur(med, smooth, Size(gaussK.toDouble(), gaussK.toDouble()), 0.0)
-                    Imgproc.resize(smooth, dstFull, fullSize, 0.0, 0.0, Imgproc.INTER_CUBIC)
-                }
-            }
-        }
-    }
-
-    private fun subtractShift128(src: Mat, bg: Mat, dst: Mat) {
-        Mat().use { src16 ->
-            Mat().use { bg16 ->
-                Mat().use { diff16 ->
-                    src.convertTo(src16, CvType.CV_16SC1)
-                    bg.convertTo(bg16, CvType.CV_16SC1)
-                    Core.subtract(src16, bg16, diff16)
-                    Core.add(diff16, Scalar(128.0), diff16)
-                    diff16.convertTo(dst, CvType.CV_8UC1)
-                }
-            }
+    internal fun estimatePaperIlluminationOnL(lChannel: Mat, dstNormL: Mat) {
+        Mat().use { illumFull ->
+            estimateSmoothIlluminationField(lChannel, illumFull)
+            Core.max(illumFull, Scalar(38.0), illumFull)
+            Core.divide(lChannel, illumFull, dstNormL, 255.0)
         }
     }
 
     /**
-     * Flagship flatbed-scanner preset: wipes shadows & warm casts to crisp pure #FFFFFF paper
-     * using a smooth Hermite S-curve while keeping ink strokes anti-aliased and signatures/stamps vivid.
+     * Ratio-preserving RGB deshadowing: multiplies R, G, and B by the EXACT SAME smooth scalar gain
+     * map pow(targetLit / illum, strength), clamped safely to [0.96, 2.15].
      */
-    private fun applyTrueScan(rgb: Mat, dst: Mat, shadowClean: Float) {
-        val cleanStrength = (shadowClean / 100.0).coerceIn(0.0, 1.0)
-        Mat().use { lab ->
-            Imgproc.cvtColor(rgb, lab, Imgproc.COLOR_RGB2Lab)
-            val ch = ArrayList<Mat>(3)
-            Core.split(lab, ch)
-            ch.useAll { c ->
-                Mat().use { normL ->
-                    Mat().use { mappedL ->
-                        Mat().use { cleanA ->
-                            Mat().use { cleanB ->
-                                Mat().use { chromaDelta ->
-                                    estimatePaperIlluminationOnL(c[0], normL)
-                                    neutralizePaperChroma(c[1], c[2], cleanA, cleanB, chromaDelta)
+    private fun deshadowRgbPreservingColor(rgb: Mat, dst: Mat, shadowClean: Float) {
+        val strength = (shadowClean / 100.0).coerceIn(0.0, 1.0)
+        if (strength <= 0.01) {
+            rgb.copyTo(dst)
+            return
+        }
 
-                                    val (pLow, pPaper) = computePercentiles(normL, lowPct = 0.015, highPct = 0.80)
-                                    // Higher shadowClean pulls darker residual shadow grays cleanly to L=255
-                                    val whiteKnee = (pPaper - 26.0 * cleanStrength).coerceIn(145.0, 246.0)
-                                    val blackKnee = (pLow * 0.85 + 10.0 * cleanStrength).coerceIn(0.0, (whiteKnee - 55.0).coerceAtLeast(25.0))
-                                    applySmoothStepLut(normL, mappedL, blackKnee, whiteKnee)
+        val ch = ArrayList<Mat>(3)
+        Core.split(rgb, ch)
+        ch.useAll { c ->
+            Mat().use { maxRG ->
+                Mat().use { v ->
+                    Core.max(c[0], c[1], maxRG)
+                    Core.max(maxRG, c[2], v)
 
-                                    // Gate blank paper (bright L & low local chroma delta) to exact neutral (128, 128) => #FFFFFF
-                                    val brightCut = (248.0 - 10.0 * cleanStrength).coerceIn(228.0, 250.0)
-                                    val chromaCut = (10.0 + 8.0 * cleanStrength).coerceIn(8.0, 22.0)
-                                    Mat().use { brightMask ->
-                                        Mat().use { neutralMask ->
-                                            Mat().use { paperMask ->
-                                                Imgproc.threshold(mappedL, brightMask, brightCut, 255.0, Imgproc.THRESH_BINARY)
-                                                Imgproc.threshold(chromaDelta, neutralMask, chromaCut, 255.0, Imgproc.THRESH_BINARY_INV)
-                                                Core.bitwise_and(brightMask, neutralMask, paperMask)
+                    Mat().use { illumFull ->
+                        estimateSmoothIlluminationField(v, illumFull)
+                        val (_, p90) = computePercentiles(illumFull, lowPct = 0.05, highPct = 0.90)
+                        val targetLit = p90.coerceIn(130.0, 248.0)
 
-                                                // Subtle +8% chroma clarity on inks/stamps/photos before locking blank paper to pure neutral
-                                                boostNeutralCenteredChannel(cleanA, 1.08)
-                                                boostNeutralCenteredChannel(cleanB, 1.08)
-                                                cleanA.setTo(Scalar(128.0), paperMask)
-                                                cleanB.setTo(Scalar(128.0), paperMask)
-                                                mappedL.setTo(Scalar(255.0), paperMask)
+                        Mat().use { illumF ->
+                            Mat().use { targetMat ->
+                                Mat().use { gain ->
+                                    Mat().use { gain3 ->
+                                        Mat().use { rgbF ->
+                                            Mat().use { outF ->
+                                                illumFull.convertTo(illumF, CvType.CV_32FC1)
+                                                Core.max(illumF, Scalar(38.0), illumF)
+                                                targetMat.create(illumF.size(), CvType.CV_32FC1)
+                                                targetMat.setTo(Scalar(targetLit))
+                                                Core.divide(targetMat, illumF, gain)
+                                                Core.max(gain, Scalar(0.96), gain)
+                                                Core.min(gain, Scalar(2.15), gain)
+                                                if (strength < 0.99) {
+                                                    Core.pow(gain, strength, gain)
+                                                }
+                                                Core.max(gain, Scalar(0.96), gain)
+                                                Core.min(gain, Scalar(2.15), gain)
+
+                                                Core.merge(listOf(gain, gain, gain), gain3)
+                                                rgb.convertTo(rgbF, CvType.CV_32FC3)
+                                                Core.multiply(rgbF, gain3, outF)
+                                                outF.convertTo(dst, CvType.CV_8UC3)
                                             }
                                         }
                                     }
-
-                                    Core.merge(listOf(mappedL, cleanA, cleanB), lab)
-                                    Imgproc.cvtColor(lab, dst, Imgproc.COLOR_Lab2RGB)
                                 }
                             }
                         }
@@ -269,173 +268,270 @@ object DocumentFilters {
                 }
             }
         }
-        applyUnsharp(dst, amount = 0.55, sigma = 0.95)
+    }
+
+    /**
+     * Samples bright background pixels (top 35% luminance) to detect white office paper
+     * vs. colored substrates (Smart NID cards, passports, tinted certificates, photo docs).
+     */
+    private fun measureSubstrateState(rgb: Mat): SubstrateState {
+        val longEdge = max(rgb.cols(), rgb.rows()).toDouble()
+        val scale = (200.0 / longEdge).coerceAtMost(1.0)
+        val sz = Size(max(24.0, rgb.cols() * scale), max(24.0, rgb.rows() * scale))
+        return Mat().use { small ->
+            Imgproc.resize(rgb, small, sz, 0.0, 0.0, Imgproc.INTER_AREA)
+            Mat().use { hsv ->
+                Imgproc.cvtColor(small, hsv, Imgproc.COLOR_RGB2HSV)
+                val hsvCh = ArrayList<Mat>(3)
+                Core.split(hsv, hsvCh)
+                hsvCh.useAll { hc ->
+                    val (_, p65V) = computePercentiles(hc[2], lowPct = 0.05, highPct = 0.65)
+                    Mat().use { brightMask ->
+                        Imgproc.threshold(hc[2], brightMask, p65V - 1.0, 255.0, Imgproc.THRESH_BINARY)
+                        val satHist = computeMaskedMedian(hc[1], brightMask)
+                        val meanScalar = Core.mean(small, brightMask)
+                        SubstrateState(
+                            medianSat = satHist,
+                            meanR = meanScalar.`val`[0].coerceAtLeast(1.0),
+                            meanG = meanScalar.`val`[1].coerceAtLeast(1.0),
+                            meanB = meanScalar.`val`[2].coerceAtLeast(1.0),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyAutoScan(rgb: Mat, dst: Mat, shadowClean: Float) {
+        Mat().use { deshadowed ->
+            deshadowRgbPreservingColor(rgb, deshadowed, shadowClean)
+            val state = measureSubstrateState(deshadowed)
+            if (state.medianSat > 24.0) {
+                // Colored ID card / certificate / photo doc: preserve authentic colors cleanly
+                applyGlobalAutoLevels(deshadowed, dst, lowPct = 0.01, highPct = 0.99, outLow = 4.0, outHigh = 250.0)
+                applyHsvVibrancy(dst, 1.08)
+            } else {
+                // White/off-white paper: gentle global WB + natural office white lift
+                val strength = (shadowClean / 100.0).coerceIn(0.0, 1.0)
+                applyGlobalWhiteBalance(deshadowed, dst, state)
+                val (pLow, pPaper) = computeRgbLumaPercentiles(dst, 0.015, 0.82)
+                val whiteKnee = (pPaper - 10.0 * strength).coerceIn(170.0, 250.0)
+                val blackKnee = (pLow * 0.9).coerceIn(0.0, (whiteKnee - 65.0).coerceAtLeast(25.0))
+                applySmoothStepLutRgb(dst, dst, blackKnee, whiteKnee)
+                applyHsvVibrancy(dst, 1.06)
+            }
+        }
+    }
+
+    private fun applyCleanColor(rgb: Mat, dst: Mat, shadowClean: Float) {
+        Mat().use { deshadowed ->
+            deshadowRgbPreservingColor(rgb, deshadowed, shadowClean)
+            applyGlobalAutoLevels(deshadowed, dst, lowPct = 0.01, highPct = 0.99, outLow = 4.0, outHigh = 250.0)
+        }
     }
 
     private fun applyMagicColor(rgb: Mat, dst: Mat, shadowClean: Float) {
-        val cleanStrength = (shadowClean / 100.0).coerceIn(0.0, 1.0)
-        Mat().use { lab ->
-            Imgproc.cvtColor(rgb, lab, Imgproc.COLOR_RGB2Lab)
-            val channels = ArrayList<Mat>(3)
-            Core.split(lab, channels)
-            channels.useAll { ch ->
-                Mat().use { normL ->
-                    Mat().use { mappedL ->
-                        Mat().use { cleanA ->
-                            Mat().use { cleanB ->
-                                Mat().use { chromaDelta ->
-                                    estimatePaperIlluminationOnL(ch[0], normL)
-                                    neutralizePaperChroma(ch[1], ch[2], cleanA, cleanB, chromaDelta)
-
-                                    val (lowCut, highCut) = computePercentiles(normL, lowPct = 0.02, highPct = 0.84)
-                                    val whiteKnee = (highCut - 20.0 * cleanStrength).coerceIn(150.0, 248.0)
-                                    val blackKnee = lowCut.coerceIn(0.0, (whiteKnee - 50.0).coerceAtLeast(25.0))
-                                    applySmoothStepLut(normL, mappedL, blackKnee, whiteKnee)
-
-                                    // Vivid +20% boost on signatures, stamps, and highlights, while paper stays neutral white
-                                    boostNeutralCenteredChannel(cleanA, 1.20)
-                                    boostNeutralCenteredChannel(cleanB, 1.20)
-
-                                    Mat().use { brightMask ->
-                                        Mat().use { neutralMask ->
-                                            Mat().use { paperMask ->
-                                                Imgproc.threshold(mappedL, brightMask, 242.0, 255.0, Imgproc.THRESH_BINARY)
-                                                Imgproc.threshold(chromaDelta, neutralMask, 14.0, 255.0, Imgproc.THRESH_BINARY_INV)
-                                                Core.bitwise_and(brightMask, neutralMask, paperMask)
-                                                cleanA.setTo(Scalar(128.0), paperMask)
-                                                cleanB.setTo(Scalar(128.0), paperMask)
-                                                mappedL.setTo(Scalar(255.0), paperMask)
-                                            }
-                                        }
-                                    }
-
-                                    Core.merge(listOf(mappedL, cleanA, cleanB), lab)
-                                    Imgproc.cvtColor(lab, dst, Imgproc.COLOR_Lab2RGB)
-                                }
-                            }
-                        }
-                    }
-                }
+        val strength = (shadowClean / 100.0).coerceIn(0.0, 1.0)
+        Mat().use { deshadowed ->
+            deshadowRgbPreservingColor(rgb, deshadowed, shadowClean)
+            val state = measureSubstrateState(deshadowed)
+            if (state.medianSat <= 26.0) {
+                // White office paper: global WB + crisp smooth white paper lift + vivid inks
+                applyGlobalWhiteBalance(deshadowed, dst, state)
+                val (pLow, pPaper) = computeRgbLumaPercentiles(dst, 0.015, 0.76)
+                val whiteKnee = (pPaper - 14.0 * strength).coerceIn(160.0, 246.0)
+                val blackKnee = pLow.coerceIn(0.0, (whiteKnee - 60.0).coerceAtLeast(25.0))
+                applySmoothStepLutRgb(dst, dst, blackKnee, whiteKnee)
+                applyHsvVibrancy(dst, 1.18)
+            } else {
+                // Colored ID card / certificate / photo doc: NEVER bleach substrate!
+                val (pLow, pHigh) = computeRgbLumaPercentiles(deshadowed, 0.015, 0.98)
+                val whiteKnee = (pHigh + 4.0).coerceIn(185.0, 252.0)
+                val blackKnee = (pLow * 0.85).coerceIn(0.0, (whiteKnee - 65.0).coerceAtLeast(25.0))
+                applySmoothStepLutRgb(deshadowed, dst, blackKnee, whiteKnee)
+                applyHsvVibrancy(dst, 1.14)
             }
         }
-        applyUnsharp(dst, amount = 0.65, sigma = 1.0)
     }
 
-    private fun applyAutoEnhance(rgb: Mat, dst: Mat, shadowClean: Float) {
-        val cleanStrength = (shadowClean / 100.0).coerceIn(0.0, 1.0)
-        Mat().use { lab ->
-            Imgproc.cvtColor(rgb, lab, Imgproc.COLOR_RGB2Lab)
-            val channels = ArrayList<Mat>(3)
-            Core.split(lab, channels)
-            channels.useAll { ch ->
-                Mat().use { normL ->
-                    Mat().use { claheL ->
-                        Mat().use { cleanA ->
-                            Mat().use { cleanB ->
-                                Mat().use { chromaDelta ->
-                                    estimatePaperIlluminationOnL(ch[0], normL)
-                                    neutralizePaperChroma(ch[1], ch[2], cleanA, cleanB, chromaDelta)
-                                    val clahe = Imgproc.createCLAHE(1.8, Size(8.0, 8.0))
-                                    clahe.apply(normL, claheL)
-                                    // Gentle top-end lift so light gray paper edges read clean
-                                    val whiteLift = (252.0 - 16.0 * cleanStrength).coerceIn(220.0, 252.0)
-                                    applySmoothStepLut(claheL, ch[0], 0.0, whiteLift)
-                                    Core.merge(listOf(ch[0], cleanA, cleanB), lab)
-                                    Imgproc.cvtColor(lab, dst, Imgproc.COLOR_Lab2RGB)
-                                }
-                            }
-                        }
-                    }
+    private fun applyLighten(rgb: Mat, dst: Mat, shadowClean: Float) {
+        Mat().use { deshadowed ->
+            deshadowRgbPreservingColor(rgb, deshadowed, (shadowClean * 0.85f).coerceIn(0f, 100f))
+            val lut = Mat(1, 256, CvType.CV_8UC1)
+            try {
+                val table = ByteArray(256)
+                for (i in 0..255) {
+                    val lifted = ((i / 255.0).pow(0.76) * 255.0).coerceIn(0.0, 255.0)
+                    table[i] = lifted.toInt().toByte()
                 }
-            }
-        }
-        applyUnsharp(dst, amount = 0.45, sigma = 1.0)
-    }
-
-    private fun applyCrispBw(rgb: Mat, dst: Mat) {
-        Mat().use { gray ->
-            Mat().use { lab ->
-                Imgproc.cvtColor(rgb, lab, Imgproc.COLOR_RGB2Lab)
-                val ch = ArrayList<Mat>(3)
-                Core.split(lab, ch)
-                ch.useAll { list ->
-                    estimatePaperIlluminationOnL(list[0], gray)
-                }
-            }
-            Mat().use { denoised ->
-                Imgproc.medianBlur(gray, denoised, 3)
-                Mat().use { bw ->
-                    val blockSize = (max(gray.cols(), gray.rows()) / 70).let {
-                        val odd = if (it % 2 == 0) it + 1 else it
-                        odd.coerceIn(21, 51)
-                    }
-                    Imgproc.adaptiveThreshold(
-                        denoised,
-                        bw,
-                        255.0,
-                        Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
-                        Imgproc.THRESH_BINARY,
-                        blockSize,
-                        11.0,
-                    )
-                    Imgproc.cvtColor(bw, dst, Imgproc.COLOR_GRAY2RGB)
-                }
+                lut.put(0, 0, table)
+                Core.LUT(deshadowed, lut, dst)
+            } finally {
+                lut.release()
             }
         }
     }
 
     private fun applyGrayscalePro(rgb: Mat, dst: Mat, shadowClean: Float) {
-        val cleanStrength = (shadowClean / 100.0).coerceIn(0.0, 1.0)
-        Mat().use { lab ->
-            Imgproc.cvtColor(rgb, lab, Imgproc.COLOR_RGB2Lab)
-            val ch = ArrayList<Mat>(3)
-            Core.split(lab, ch)
-            ch.useAll { list ->
-                Mat().use { normL ->
-                    Mat().use { mapped ->
-                        estimatePaperIlluminationOnL(list[0], normL)
-                        val (pLow, pHigh) = computePercentiles(normL, lowPct = 0.015, highPct = 0.82)
-                        val whiteKnee = (pHigh - 22.0 * cleanStrength).coerceIn(145.0, 248.0)
-                        val blackKnee = pLow.coerceIn(0.0, (whiteKnee - 55.0).coerceAtLeast(25.0))
-                        applySmoothStepLut(normL, mapped, blackKnee, whiteKnee)
-                        Imgproc.cvtColor(mapped, dst, Imgproc.COLOR_GRAY2RGB)
+        Mat().use { deshadowed ->
+            deshadowRgbPreservingColor(rgb, deshadowed, shadowClean)
+            Mat().use { gray ->
+                Imgproc.cvtColor(deshadowed, gray, Imgproc.COLOR_RGB2GRAY)
+                val (pLow, pHigh) = computePercentiles(gray, lowPct = 0.015, highPct = 0.96)
+                val whiteKnee = pHigh.coerceIn(160.0, 250.0)
+                val blackKnee = pLow.coerceIn(0.0, (whiteKnee - 55.0).coerceAtLeast(25.0))
+                Mat().use { stretched ->
+                    applySmoothStepLut(gray, stretched, blackKnee, whiteKnee)
+                    Imgproc.cvtColor(stretched, dst, Imgproc.COLOR_GRAY2RGB)
+                }
+            }
+        }
+    }
+
+    private fun applyCrispBw(rgb: Mat, dst: Mat, shadowClean: Float) {
+        Mat().use { deshadowed ->
+            deshadowRgbPreservingColor(rgb, deshadowed, shadowClean)
+            Mat().use { gray ->
+                Imgproc.cvtColor(deshadowed, gray, Imgproc.COLOR_RGB2GRAY)
+                Mat().use { denoised ->
+                    Imgproc.medianBlur(gray, denoised, 3)
+                    Mat().use { bw ->
+                        val blockSize = (max(gray.cols(), gray.rows()) / 65).let {
+                            val odd = if (it % 2 == 0) it + 1 else it
+                            odd.coerceIn(21, 51)
+                        }
+                        Imgproc.adaptiveThreshold(
+                            denoised,
+                            bw,
+                            255.0,
+                            Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
+                            Imgproc.THRESH_BINARY,
+                            blockSize,
+                            11.0,
+                        )
+                        Imgproc.cvtColor(bw, dst, Imgproc.COLOR_GRAY2RGB)
                     }
                 }
             }
         }
-        applyUnsharp(dst, amount = 0.45, sigma = 1.0)
     }
 
-    private fun applyLighten(rgb: Mat, dst: Mat) {
-        Mat().use { lab ->
-            Imgproc.cvtColor(rgb, lab, Imgproc.COLOR_RGB2Lab)
+    private fun applyGlobalWhiteBalance(src: Mat, dst: Mat, state: SubstrateState) {
+        val target = (state.meanR + state.meanG + state.meanB) / 3.0
+        val gR = (target / state.meanR).coerceIn(0.88, 1.16)
+        val gG = (target / state.meanG).coerceIn(0.88, 1.16)
+        val gB = (target / state.meanB).coerceIn(0.88, 1.16)
+
+        val ch = ArrayList<Mat>(3)
+        Core.split(src, ch)
+        ch.useAll { c ->
+            c[0].convertTo(c[0], CvType.CV_8UC1, gR, 0.0)
+            c[1].convertTo(c[1], CvType.CV_8UC1, gG, 0.0)
+            c[2].convertTo(c[2], CvType.CV_8UC1, gB, 0.0)
+            Core.merge(c, dst)
+        }
+    }
+
+    private fun applyGlobalAutoLevels(
+        src: Mat,
+        dst: Mat,
+        lowPct: Double,
+        highPct: Double,
+        outLow: Double,
+        outHigh: Double,
+    ) {
+        val (pLow, pHigh) = computeRgbLumaPercentiles(src, lowPct, highPct)
+        val span = (pHigh - pLow).coerceAtLeast(30.0)
+        val outSpan = outHigh - outLow
+        val lut = Mat(1, 256, CvType.CV_8UC1)
+        try {
+            val table = ByteArray(256)
+            for (i in 0..255) {
+                val t = ((i - pLow) / span).coerceIn(0.0, 1.0)
+                table[i] = (outLow + t * outSpan).coerceIn(0.0, 255.0).toInt().toByte()
+            }
+            lut.put(0, 0, table)
+            Core.LUT(src, lut, dst)
+        } finally {
+            lut.release()
+        }
+    }
+
+    private fun applyHsvVibrancy(rgbDst: Mat, satFactor: Double) {
+        Mat().use { hsv ->
+            Imgproc.cvtColor(rgbDst, hsv, Imgproc.COLOR_RGB2HSV)
             val ch = ArrayList<Mat>(3)
-            Core.split(lab, ch)
-            ch.useAll { list ->
-                Mat().use { normL ->
-                    estimatePaperIlluminationOnL(list[0], normL)
-                    val lut = Mat(1, 256, CvType.CV_8UC1)
-                    try {
-                        val table = ByteArray(256)
-                        for (i in 0..255) {
-                            val lifted = ((i / 255.0).pow(0.72) * 255.0).coerceIn(0.0, 255.0)
-                            table[i] = lifted.toInt().toByte()
+            Core.split(hsv, ch)
+            ch.useAll { c ->
+                c[1].convertTo(c[1], CvType.CV_8UC1, satFactor, 0.0)
+                Core.merge(c, hsv)
+                Imgproc.cvtColor(hsv, rgbDst, Imgproc.COLOR_HSV2RGB)
+            }
+        }
+    }
+
+    /**
+     * Single-pass noise-gated unsharp masking: leaves flat paper/skin/noise (|src - blur| < 5)
+     * untouched while crisping genuine text strokes and fine borders without crunchy white halos.
+     */
+    private fun applyNoiseGatedSharpen(srcDst: Mat, amount: Double) {
+        Mat().use { blur ->
+            Imgproc.GaussianBlur(srcDst, blur, Size(0.0, 0.0), 0.95)
+            Mat().use { diff ->
+                Core.absdiff(srcDst, blur, diff)
+                Mat().use { diffGray ->
+                    Imgproc.cvtColor(diff, diffGray, Imgproc.COLOR_RGB2GRAY)
+                    Mat().use { edgeMask ->
+                        Imgproc.threshold(diffGray, edgeMask, 5.0, 255.0, Imgproc.THRESH_BINARY)
+                        Imgproc.GaussianBlur(edgeMask, edgeMask, Size(3.0, 3.0), 0.0)
+                        Mat().use { sharpened ->
+                            Core.addWeighted(srcDst, 1.0 + amount, blur, -amount, 0.0, sharpened)
+                            Mat().use { maskF ->
+                                Mat().use { mask3F ->
+                                    Mat().use { srcF ->
+                                        Mat().use { sharpF ->
+                                            edgeMask.convertTo(maskF, CvType.CV_32FC1, 1.0 / 255.0)
+                                            Core.merge(listOf(maskF, maskF, maskF), mask3F)
+                                            srcDst.convertTo(srcF, CvType.CV_32FC3)
+                                            sharpened.convertTo(sharpF, CvType.CV_32FC3)
+                                            Core.subtract(sharpF, srcF, sharpF)
+                                            Core.multiply(sharpF, mask3F, sharpF)
+                                            Core.add(srcF, sharpF, srcF)
+                                            srcF.convertTo(srcDst, CvType.CV_8UC3)
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        lut.put(0, 0, table)
-                        Core.LUT(normL, lut, list[0])
-                    } finally {
-                        lut.release()
                     }
-                    Core.merge(ch, lab)
-                    Imgproc.cvtColor(lab, dst, Imgproc.COLOR_Lab2RGB)
                 }
             }
         }
     }
 
     /**
-     * Smooth Hermite S-curve LUT mapping [blackKnee..whiteKnee] -> [0..255] with gentle
-     * anti-aliased transitions so scanned text looks printed rather than aliased 1-bit B&W.
+     * Smooth Hermite S-curve LUT applied identically to all 3 RGB channels (preserves hue).
+     */
+    private fun applySmoothStepLutRgb(src: Mat, dst: Mat, blackKnee: Double, whiteKnee: Double) {
+        val span = (whiteKnee - blackKnee).coerceAtLeast(20.0)
+        val lut = Mat(1, 256, CvType.CV_8UC1)
+        try {
+            val table = ByteArray(256)
+            for (i in 0..255) {
+                val t = ((i - blackKnee) / span).coerceIn(0.0, 1.0)
+                val smooth = t * t * (3.0 - 2.0 * t)
+                val out = (0.40 * t + 0.60 * smooth) * 255.0
+                table[i] = out.coerceIn(0.0, 255.0).toInt().toByte()
+            }
+            lut.put(0, 0, table)
+            Core.LUT(src, lut, dst)
+        } finally {
+            lut.release()
+        }
+    }
+
+    /**
+     * Smooth Hermite S-curve LUT on a single-channel Mat (reused by OcrPreprocessor).
      */
     internal fun applySmoothStepLut(src: Mat, dst: Mat, blackKnee: Double, whiteKnee: Double) {
         val span = (whiteKnee - blackKnee).coerceAtLeast(20.0)
@@ -444,7 +540,6 @@ object DocumentFilters {
             val table = ByteArray(256)
             for (i in 0..255) {
                 val t = ((i - blackKnee) / span).coerceIn(0.0, 1.0)
-                // Blend linear (35%) + cubic smoothstep (65%) for natural ink darkness & crisp white paper
                 val smooth = t * t * (3.0 - 2.0 * t)
                 val out = (0.35 * t + 0.65 * smooth) * 255.0
                 table[i] = out.coerceIn(0.0, 255.0).toInt().toByte()
@@ -456,20 +551,35 @@ object DocumentFilters {
         }
     }
 
-    private fun boostNeutralCenteredChannel(channel: Mat, factor: Double) {
-        Mat().use { f ->
-            channel.convertTo(f, CvType.CV_32FC1)
-            Core.subtract(f, Scalar(128.0), f)
-            Core.multiply(f, Scalar(factor), f)
-            Core.add(f, Scalar(128.0), f)
-            f.convertTo(channel, CvType.CV_8UC1)
+    private fun computeRgbLumaPercentiles(rgb: Mat, lowPct: Double, highPct: Double): Pair<Double, Double> =
+        Mat().use { gray ->
+            Imgproc.cvtColor(rgb, gray, Imgproc.COLOR_RGB2GRAY)
+            computePercentiles(gray, lowPct, highPct)
         }
-    }
 
-    private fun applyUnsharp(srcDst: Mat, amount: Double, sigma: Double) {
-        Mat().use { blur ->
-            Imgproc.GaussianBlur(srcDst, blur, Size(0.0, 0.0), sigma)
-            Core.addWeighted(srcDst, 1.0 + amount, blur, -amount, 0.0, srcDst)
+    private fun computeMaskedMedian(channel: Mat, mask: Mat): Double {
+        val hist = Mat()
+        try {
+            val histSize = MatOfInt(256)
+            val ranges = MatOfFloat(0f, 256f)
+            val channels = MatOfInt(0)
+            try {
+                Imgproc.calcHist(listOf(channel), channels, mask, hist, histSize, ranges)
+            } finally {
+                histSize.release()
+                ranges.release()
+                channels.release()
+            }
+            val total = Core.countNonZero(mask).toDouble().coerceAtLeast(1.0)
+            val half = total * 0.5
+            var cum = 0.0
+            for (i in 0..255) {
+                cum += hist.get(i, 0)[0]
+                if (cum >= half) return i.toDouble()
+            }
+            return 0.0
+        } finally {
+            hist.release()
         }
     }
 
@@ -512,8 +622,8 @@ object DocumentFilters {
         }
     }
 
-    private fun safeOddKernel(minDim: Double, preferred: Int, maxVal: Int): Int {
-        val upper = min(maxVal, (minDim * 0.5).toInt()).coerceAtLeast(3)
+    private fun safeOddKernel(minDim: Double, preferred: Int, maxRatio: Double, maxCap: Int): Int {
+        val upper = min(maxCap, (minDim * maxRatio).toInt()).coerceAtLeast(3)
         var k = preferred.coerceIn(3, upper)
         if (k % 2 == 0) k -= 1
         return k.coerceAtLeast(3)

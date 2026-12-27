@@ -215,11 +215,9 @@ object PerspectiveWarper {
      * indicates shallower edge sharpness, avoiding ringing/halos on fine text strokes.
      */
     private fun applyEdgeAwareSharpen(rgba: Mat, cornerRatio: Double) {
-        val edgeBoost = when {
-            cornerRatio < 0.45 -> 0.55
-            cornerRatio < 0.65 -> 0.35
-            else -> 0.20
-        }
+        // Leave primary noise-gated sharpening to DocumentFilters so JPEGs are never triple-sharpened.
+        if (cornerRatio >= 0.65) return
+        val edgeBoost = if (cornerRatio < 0.45) 0.22 else 0.12
         Mat().use { blurred ->
             Imgproc.GaussianBlur(rgba, blurred, Size(0.0, 0.0), 1.15)
             Mat().use { crisp ->
