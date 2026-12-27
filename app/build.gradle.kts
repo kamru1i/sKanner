@@ -83,6 +83,7 @@ android {
     jniLibs {
       // Required for Android 15/16 16 KB ELF memory page alignment on uncompressed native libs
       useLegacyPackaging = false
+      pickFirsts += "**/libc++_shared.so"
     }
     resources {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -148,8 +149,9 @@ dependencies {
   implementation(libs.androidx.exifinterface)
   implementation(libs.androidx.documentfile)
 
-  // Offline On-Device OCR
+  // Offline On-Device OCR (Bangla + English Tesseract 5.5 + Fast Latin ML Kit)
   implementation(libs.mlkit.text.recognition)
+  implementation(libs.tesseract4android.openmp)
 
   // Local tests
   testImplementation(libs.junit)

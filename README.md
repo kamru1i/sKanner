@@ -51,24 +51,29 @@ Smartphone cameras use large wide-aperture lenses (`f/1.7–f/1.9`), which leave
 - **Pixel-Accurate Manual Crop:** 4 draggable corners + 4 edge midpoints with a **circular `2.5x` Magnifier Loupe** that flips position automatically near screen edges.
 - **True Aspect-Ratio Recovery:** Uses pinhole camera orthogonality (Zhang vanishing-point formula) with presets (`True Ratio`, `A4`, `ID Card`, `Free`) so angled shots never look vertically squashed.
 
-### 3. Six Non-Destructive CamScanner-Style Filters
+### 3. Seven Non-Destructive Flatbed-Grade Filters
 Raw captures (`raw.jpg`), dewarped bases (`warped.jpg`), and filtered renders (`rendered.jpg`) are stored separately so you can re-crop, switch filters, or adjust sliders at any time without losing fidelity.
 
 | Filter | Best For | Pipeline |
 | :--- | :--- | :--- |
-| **`Magic Color`** *(default)* | Everyday docs, blue signatures, red stamps | LAB L-channel illumination norm + top-12% white-paper stretch + `+18%` chroma boost + unsharp mask |
-| **`Auto Enhance`** | Balanced shadow removal | LAB L-channel norm + CLAHE (`2.0`) + light sharpening |
-| **`Crisp B&W`** | Photocopy / print-ready scans | LAB illumination norm + median denoise + Gaussian adaptive threshold |
-| **`Grayscale Pro`** | Seals, monochrome charts, ID prints | LAB illumination norm + grayscale CLAHE (`2.2`) + sharpening |
-| **`Lighten`** | Dim lighting or glossy receipts | LAB illumination norm + `γ = 0.72` luminance lift |
+| **`True Scan`** *(default)* | Flatbed-scanner look, deep phone/hand shadows | Edge-preserving median L-channel surface norm + local LAB A/B chroma neutralization + smooth Hermite S-curve + `#FFFFFF` paper gate |
+| **`Magic Color`** | Everyday docs, blue signatures, red stamps | Edge-preserving shadow wipe + neutral paper gate + vivid `+20%` ink/stamp chroma boost |
+| **`Auto Enhance`** | Balanced shadow removal | Median L-channel norm + chroma neutralization + gentle CLAHE (`1.8`) |
+| **`Crisp B&W`** | Photocopy / print-ready scans | Median L-channel norm + median denoise + Gaussian adaptive threshold |
+| **`Grayscale Pro`** | Seals, monochrome charts, ID prints | Median L-channel norm + smooth S-curve grayscale |
+| **`Lighten`** | Dim lighting or glossy receipts | Median L-channel norm + `γ = 0.72` luminance lift |
 | **`Original`** | Unaltered color fidelity | Pure dewarped image |
 
-Includes **Brightness** (`-50..+50`), **Contrast** (`0.5..2.0x`), **Sharpness** (`0..100`), **press-and-hold Original compare**, and **`Apply to All Pages`**.
+Includes **`Shadow Clean`** (`0..100%`), **Brightness** (`-50..+50`), **Contrast** (`0.5..2.0x`), **Sharpness** (`0..100`), **press-and-hold Original compare**, and **`Apply to All Pages`**.
 
-### 4. ID Card 2-in-1 A4 Mode & Searchable Offline PDFs
+### 4. ID Card 2-in-1 A4 Mode & Triple-Engine OCR Studio (`বাংলা + EN`)
 - **ID Card Mode (Front → Back):** Captures both sides at ISO ID-1 proportions and places them neatly centered on a single **A4 PDF page**.
 - **Watermark-Free `PdfDocument` Engine:** Choose `A4`, `Letter`, `Fit Image`, or `ID Card 2-in-1`, margins (`None` / `Small`), and presets (`HD Print ~300 DPI`, `Balanced ~200 DPI`, `Compact ~150 DPI`) with live **estimated file size**.
-- **On-Device Offline OCR (ML Kit):** Extracts copyable text, auto-suggests smart document titles, enables **full-text search inside scanned pages**, and embeds an invisible **searchable OCR text layer** beneath the opaque scan bitmap so every exported PDF is Ctrl+F searchable.
+- **Triple-Engine OCR Studio (Shadow-Stripped Pre-Pass):**
+  - **`বাংলা + EN (Offline)` *(default)*:** Bundled **Tesseract `5.5.1` OpenMP** (`ben+eng` `tessdata_fast` models) for 100% offline mixed Bangla + English recognition.
+  - **`Fast EN (Offline)`:** Google ML Kit Text Recognition v2 with reading-order line sorting.
+  - **`✨ AI Ultra` (Optional):** Direct **Gemini `2.5` Flash Vision** mode using your own free Google AI Studio key for handwriting, complex deeds, NID cards, and tables.
+  - Editable **OCR Studio** bottom sheet with **Full Doc OCR**, `Copy`, `Save Edits`, `Share`, smart Bangla/English auto-titling, content search, and invisible searchable PDF text layer.
 
 ### 5. Document Library & Zero-Cost Personal Cloud Sync
 - **Library Management:** Folders (`ID Cards`, `Receipts`, `Official`, + custom), search by title or OCR content, rename, move, reorder pages, merge documents, and gallery import via Android Photo Picker.
@@ -135,7 +140,7 @@ flowchart LR
 | **Camera** | Jetpack CameraX `1.6.2` (`core`, `camera2`, `lifecycle`, `view`, `compose`) |
 | **Computer Vision** | OpenCV Android `4.14.0` (16 KB ELF `PT_LOAD` aligned) |
 | **Database & Storage** | Room `2.8.5` (KSP `2.3.16`) · Non-destructive `filesDir` · Coil `2.7.0` |
-| **OCR & PDF** | ML Kit Text Recognition `16.0.1` (offline) · Native `android.graphics.pdf.PdfDocument` |
+| **OCR & PDF** | Tesseract `5.5.1` OpenMP (`ben+eng` offline) · ML Kit `16.0.1` · Optional Gemini `2.5` Flash · Native `PdfDocument` |
 | **Cloud & Updates** | `androidx.documentfile` (SAF) · Google Drive REST v3 · GitHub Releases API |
 
 ---

@@ -58,10 +58,11 @@ data class PageEntity(
     val renderedPath: String,
     val cropPointsJson: String,
     val rotationDeg: Int = 0,
-    val filterType: String = FilterType.MAGIC_COLOR.name,
+    val filterType: String = FilterType.TRUE_SCAN.name,
     val brightness: Float = 0f,
     val contrast: Float = 1.0f,
     val sharpness: Float = 35f,
+    val shadowClean: Float = 82f,
     val ocrText: String = "",
     val ocrBlocksJson: String = "",
 )

@@ -92,6 +92,7 @@ import me.kamrulislam.skanner.pdf.PdfMargin
 import me.kamrulislam.skanner.pdf.PdfPageSize
 import me.kamrulislam.skanner.pdf.PdfQualityPreset
 import me.kamrulislam.skanner.pdf.ShareHelper
+import me.kamrulislam.skanner.ui.ocr.OcrStudioSheet
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -115,7 +116,8 @@ fun DocumentDetailScreen(
     var showRenameDialog by remember { mutableStateOf(false) }
     var showMergeDialog by remember { mutableStateOf(false) }
     var mergeCandidates by remember { mutableStateOf<List<DocumentEntity>>(emptyList()) }
-    var ocrTextModal by remember { mutableStateOf<String?>(null) }
+    var ocrPageTarget by remember { mutableStateOf<PageEntity?>(null) }
+    var showFullDocOcrSheet by remember { mutableStateOf(false) }
     var exportOptions by remember(doc?.isIdCardMode) {
         mutableStateOf(
             ExportOptions(
@@ -160,6 +162,9 @@ fun DocumentDetailScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { if (pages.isNotEmpty()) showFullDocOcrSheet = true }) {
+                        Icon(Icons.Rounded.TextFields, "Full Doc OCR")
+                    }
                     IconButton(onClick = {
                         scope.launch {
                             mergeCandidates = container.repository.getOtherDocuments(docId)
@@ -219,12 +224,7 @@ fun DocumentDetailScreen(
                         onMoveRight = { scope.launch { container.repository.swapPageOrders(pages, index, index + 1) } },
                         onCrop = { onCropPage(page.id) },
                         onEnhance = { onEnhancePage(page.id) },
-                        onOcr = {
-                            scope.launch {
-                                val text = page.ocrText.ifBlank { container.repository.runOcrOnPage(page.id) }
-                                ocrTextModal = text.ifBlank { "No text found on page ${index + 1}." }
-                            }
-                        },
+                        onOcr = { ocrPageTarget = page },
                         onDelete = { scope.launch { container.repository.deletePage(page) } },
                     )
                 }
@@ -450,20 +450,43 @@ fun DocumentDetailScreen(
         )
     }
 
-    ocrTextModal?.let { txt ->
-        AlertDialog(
-            onDismissRequest = { ocrTextModal = null },
-            title = { Text("Page OCR Text") },
-            text = { Text(txt, modifier = Modifier.verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall) },
-            confirmButton = {
-                TextButton(onClick = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("sKanner OCR", txt))
-                    Toast.makeText(context, "Copied!", Toast.LENGTH_SHORT).show()
-                    ocrTextModal = null
-                }) { Text("Copy") }
+    ocrPageTarget?.let { targetPage ->
+        OcrStudioSheet(
+            title = "Page ${targetPage.pageOrder + 1} OCR Studio",
+            container = container,
+            initialText = targetPage.ocrText,
+            onRunOcr = { mode, key ->
+                container.repository.runOcrOnPage(
+                    pageId = targetPage.id,
+                    mode = mode,
+                    geminiApiKey = key,
+                    autoRenameIfDefault = true,
+                )
             },
-            dismissButton = { TextButton(onClick = { ocrTextModal = null }) { Text("Close") } },
+            onSaveText = { edited ->
+                container.repository.updatePageOcrText(targetPage.id, edited)
+            },
+            onDismiss = { ocrPageTarget = null },
+        )
+    }
+
+    if (showFullDocOcrSheet) {
+        val combinedExisting = remember(pages) {
+            pages.mapIndexedNotNull { idx, p ->
+                if (p.ocrText.isBlank()) null
+                else if (pages.size == 1) p.ocrText else "--- Page ${idx + 1} ---\n${p.ocrText}"
+            }.joinToString("\n\n")
+        }
+        OcrStudioSheet(
+            title = "Full Doc OCR (${pages.size} pages)",
+            container = container,
+            initialText = combinedExisting,
+            autoRunIfBlank = combinedExisting.isBlank(),
+            allowSaveEdits = false,
+            onRunOcr = { mode, key ->
+                container.repository.runOcrOnDocument(docId, mode, key)
+            },
+            onDismiss = { showFullDocOcrSheet = false },
         )
     }
 }

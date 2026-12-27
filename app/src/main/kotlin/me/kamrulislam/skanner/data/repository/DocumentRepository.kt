@@ -1,5 +1,6 @@
 package me.kamrulislam.skanner.data.repository
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +21,7 @@ import me.kamrulislam.skanner.data.db.PageEntity
 import me.kamrulislam.skanner.data.storage.FileStorageManager
 import me.kamrulislam.skanner.ocr.OcrEngine
 import me.kamrulislam.skanner.ocr.OcrLineBox
+import me.kamrulislam.skanner.ocr.OcrMode
 import me.kamrulislam.skanner.ocr.SmartTitleHelper
 import java.io.File
 import java.text.SimpleDateFormat
@@ -28,6 +30,7 @@ import java.util.Locale
 import java.util.UUID
 
 class DocumentRepository(
+    private val appContext: Context,
     private val dao: DocumentDao,
     val storage: FileStorageManager,
 ) {
@@ -154,7 +157,7 @@ class DocumentRepository(
         liveQuadHint: NormalizedQuad? = null,
         cornerRatioHint: Double = 1.0,
         preset: AspectPreset = AspectPreset.AUTO_TRUE,
-        defaultFilter: FilterType = FilterType.MAGIC_COLOR,
+        defaultFilter: FilterType = FilterType.TRUE_SCAN,
         autoWarpNow: Boolean = true,
     ): PageEntity = withContext(Dispatchers.Default) {
         val tag = UUID.randomUUID().toString().take(8)
@@ -200,6 +203,7 @@ class DocumentRepository(
                 renderedPath = renderedFile.absolutePath,
                 cropPointsJson = quad.toJson(),
                 filterType = defaultFilter.name,
+                shadowClean = 82f,
             )
             val newId = dao.insertPage(entity)
             dao.refreshDocumentSummary(docId)
@@ -212,7 +216,7 @@ class DocumentRepository(
     suspend fun addPagesFromGalleryUris(
         docId: Long,
         uris: List<Uri>,
-        defaultFilter: FilterType = FilterType.MAGIC_COLOR,
+        defaultFilter: FilterType = FilterType.TRUE_SCAN,
     ): List<PageEntity> = withContext(Dispatchers.Default) {
         uris.map { uri ->
             val temp = storage.createTempCaptureFile()
@@ -252,8 +256,8 @@ class DocumentRepository(
             val warped = PerspectiveWarper.warp(base, workingQuad, preset, maxLongEdge = 3200)
             try {
                 storage.saveBitmapAsJpeg(warped, File(page.warpedPath), quality = 94)
-                val filter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.MAGIC_COLOR)
-                val settings = FilterSettings(filter, page.brightness, page.contrast, page.sharpness)
+                val filter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.TRUE_SCAN)
+                val settings = FilterSettings(filter, page.brightness, page.contrast, page.sharpness, page.shadowClean)
                 val rendered = DocumentFilters.apply(warped, settings)
                 try {
                     storage.saveBitmapAsJpeg(rendered, File(page.renderedPath), quality = 90)
@@ -295,6 +299,7 @@ class DocumentRepository(
                 brightness = settings.brightness,
                 contrast = settings.contrast,
                 sharpness = settings.sharpness,
+                shadowClean = settings.shadowClean,
             )
             dao.updatePage(updated)
             dao.refreshDocumentSummary(page.documentId)
@@ -307,24 +312,51 @@ class DocumentRepository(
             pages.forEach { applyFilterToPage(it.id, settings) }
         }
 
-    suspend fun runOcrOnPage(pageId: Long, autoRenameIfDefault: Boolean = true): String =
-        withContext(Dispatchers.Default) {
-            val page = dao.getPage(pageId) ?: return@withContext ""
-            val bmp = ExifBitmapLoader.loadUprightBitmap(File(page.renderedPath), maxLongEdge = 2000)
-            try {
-                val result = OcrEngine.recognize(bmp)
-                val jsonBoxes = OcrLineBox.listToJson(result.lines)
-                dao.updatePage(page.copy(ocrText = result.fullText, ocrBlocksJson = jsonBoxes))
-                if (autoRenameIfDefault && result.fullText.isNotBlank()) {
-                    val doc = dao.getDocument(page.documentId)
-                    if (doc != null && doc.title.startsWith("sKanner_") && page.pageOrder == 0) {
-                        val suggested = SmartTitleHelper.suggestTitle(result.fullText, doc.createdAt)
-                        dao.renameDocument(doc.id, suggested)
-                    }
+    suspend fun updatePageOcrText(pageId: Long, editedText: String) = withContext(Dispatchers.IO) {
+        val page = dao.getPage(pageId) ?: return@withContext
+        dao.updatePage(page.copy(ocrText = editedText.trim()))
+    }
+
+    suspend fun runOcrOnPage(
+        pageId: Long,
+        mode: OcrMode = OcrMode.OFFLINE_BANGLA_ENGLISH,
+        geminiApiKey: String = "",
+        autoRenameIfDefault: Boolean = true,
+    ): String = withContext(Dispatchers.Default) {
+        val page = dao.getPage(pageId) ?: return@withContext ""
+        val bmp = ExifBitmapLoader.loadUprightBitmap(File(page.renderedPath), maxLongEdge = 2400)
+        try {
+            val result = OcrEngine.recognize(appContext, bmp, mode, geminiApiKey)
+            val jsonBoxes = if (result.lines.isNotEmpty()) OcrLineBox.listToJson(result.lines) else page.ocrBlocksJson
+            dao.updatePage(page.copy(ocrText = result.fullText, ocrBlocksJson = jsonBoxes))
+            if (autoRenameIfDefault && result.fullText.isNotBlank()) {
+                val doc = dao.getDocument(page.documentId)
+                if (doc != null && doc.title.startsWith("sKanner_") && page.pageOrder == 0) {
+                    val suggested = SmartTitleHelper.suggestTitle(result.fullText, doc.createdAt)
+                    dao.renameDocument(doc.id, suggested)
                 }
-                result.fullText
-            } finally {
-                bmp.recycle()
             }
+            result.fullText
+        } finally {
+            bmp.recycle()
         }
+    }
+
+    suspend fun runOcrOnDocument(
+        docId: Long,
+        mode: OcrMode = OcrMode.OFFLINE_BANGLA_ENGLISH,
+        geminiApiKey: String = "",
+    ): String = withContext(Dispatchers.Default) {
+        val pages = dao.getPages(docId)
+        if (pages.isEmpty()) return@withContext ""
+        pages.mapIndexed { idx, p ->
+            val txt = runOcrOnPage(
+                pageId = p.id,
+                mode = mode,
+                geminiApiKey = geminiApiKey,
+                autoRenameIfDefault = idx == 0,
+            )
+            if (pages.size == 1) txt else "--- Page ${idx + 1} ---\n$txt"
+        }.joinToString("\n\n").trim()
+    }
 }

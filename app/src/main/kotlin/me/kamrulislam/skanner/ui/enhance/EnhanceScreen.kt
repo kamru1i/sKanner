@@ -74,6 +74,7 @@ import me.kamrulislam.skanner.cv.DocumentFilters
 import me.kamrulislam.skanner.cv.ExifBitmapLoader
 import me.kamrulislam.skanner.cv.FilterSettings
 import me.kamrulislam.skanner.cv.FilterType
+import me.kamrulislam.skanner.ui.ocr.OcrStudioSheet
 import me.kamrulislam.skanner.ui.theme.SharpGreen
 import java.io.File
 import kotlin.math.roundToInt
@@ -98,13 +99,14 @@ fun EnhanceScreen(
     var applyToAll by remember { mutableStateOf(false) }
     var holdingOriginal by remember { mutableStateOf(false) }
     var isSaving by remember { mutableStateOf(false) }
-    var isRunningOcr by remember { mutableStateOf(false) }
-    var ocrDialogText by remember { mutableStateOf<String?>(null) }
+    var showOcrSheet by remember { mutableStateOf(false) }
+    var currentOcrText by remember { mutableStateOf("") }
 
     LaunchedEffect(pageId) {
         val page = container.repository.getPage(pageId) ?: return@LaunchedEffect
-        val loadedFilter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.MAGIC_COLOR)
-        settings = FilterSettings(loadedFilter, page.brightness, page.contrast, page.sharpness)
+        val loadedFilter = runCatching { FilterType.valueOf(page.filterType) }.getOrDefault(FilterType.TRUE_SCAN)
+        settings = FilterSettings(loadedFilter, page.brightness, page.contrast, page.sharpness, page.shadowClean)
+        currentOcrText = page.ocrText
 
         val preview = withContext(Dispatchers.IO) {
             ExifBitmapLoader.loadUprightBitmap(File(page.warpedPath), maxLongEdge = 1100)
@@ -141,25 +143,15 @@ fun EnhanceScreen(
                 },
                 actions = {
                     IconButton(
-                        enabled = !isRunningOcr,
+                        enabled = !isSaving && basePreview != null,
                         onClick = {
                             scope.launch {
-                                isRunningOcr = true
-                                runCatching {
-                                    container.repository.applyFilterToPage(pageId, settings)
-                                    container.repository.runOcrOnPage(pageId, autoRenameIfDefault = true)
-                                }.onSuccess { text ->
-                                    isRunningOcr = false
-                                    ocrDialogText = text.ifBlank { "No text detected on this page." }
-                                }.onFailure { err ->
-                                    isRunningOcr = false
-                                    Toast.makeText(context, "OCR error: ${err.message}", Toast.LENGTH_SHORT).show()
-                                }
+                                runCatching { container.repository.applyFilterToPage(pageId, settings) }
+                                showOcrSheet = true
                             }
                         },
                     ) {
-                        if (isRunningOcr) CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                        else Icon(Icons.Rounded.TextFields, "Extract OCR Text")
+                        Icon(Icons.Rounded.TextFields, "OCR Studio (বাংলা + EN)")
                     }
 
                     Button(
@@ -173,8 +165,6 @@ fun EnhanceScreen(
                                     } else {
                                         container.repository.applyFilterToPage(pageId, settings)
                                     }
-                                    // Background OCR extraction so PDF search works immediately
-                                    container.repository.runOcrOnPage(pageId, autoRenameIfDefault = true)
                                 }.onSuccess {
                                     isSaving = false
                                     onDone()
@@ -208,6 +198,12 @@ fun EnhanceScreen(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
+                        Text("Shadow Clean (${settings.shadowClean.roundToInt()}%)", style = MaterialTheme.typography.labelSmall, color = SharpGreen, fontWeight = FontWeight.SemiBold)
+                        Slider(
+                            value = settings.shadowClean,
+                            valueRange = 0f..100f,
+                            onValueChange = { settings = settings.copy(shadowClean = it) },
+                        )
                         Text("Brightness (${settings.brightness.roundToInt()})", style = MaterialTheme.typography.labelSmall)
                         Slider(
                             value = settings.brightness,
@@ -340,28 +336,26 @@ fun EnhanceScreen(
         }
     }
 
-    ocrDialogText?.let { text ->
-        AlertDialog(
-            onDismissRequest = { ocrDialogText = null },
-            title = { Text("Extracted OCR Text") },
-            text = {
-                Text(
-                    text = text,
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    style = MaterialTheme.typography.bodySmall,
+    if (showOcrSheet) {
+        OcrStudioSheet(
+            title = "OCR Studio",
+            container = container,
+            initialText = currentOcrText,
+            onRunOcr = { mode, key ->
+                val extracted = container.repository.runOcrOnPage(
+                    pageId = pageId,
+                    mode = mode,
+                    geminiApiKey = key,
+                    autoRenameIfDefault = true,
                 )
+                currentOcrText = extracted
+                extracted
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("sKanner OCR", text))
-                    Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
-                    ocrDialogText = null
-                }) { Text("Copy Text") }
+            onSaveText = { edited ->
+                currentOcrText = edited
+                container.repository.updatePageOcrText(pageId, edited)
             },
-            dismissButton = {
-                TextButton(onClick = { ocrDialogText = null }) { Text("Close") }
-            },
+            onDismiss = { showOcrSheet = false },
         )
     }
 }

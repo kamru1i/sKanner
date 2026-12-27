@@ -15,6 +15,13 @@ class SmartTitleAndVersionTest {
     }
 
     @Test
+    fun suggestTitle_extractsBanglaHeading() {
+        val text = "12\nজাতীয় পরিচয়পত্র\nনাম: কামরুল ইসলাম"
+        val title = SmartTitleHelper.suggestTitle(text, 0L)
+        assertEquals("জাতীয় পরিচয়পত্র", title)
+    }
+
+    @Test
     fun suggestTitle_fallsBackToTimestampWhenBlank() {
         val title = SmartTitleHelper.suggestTitle("   \n  123 ", 1_700_000_000_000L)
         assertTrue(title.startsWith("sKanner_"))

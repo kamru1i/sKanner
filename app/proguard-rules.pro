@@ -20,3 +20,9 @@
 
 # Room entities
 -keep class me.kamrulislam.skanner.data.db.** { *; }
+
+# Tesseract4Android / Leptonica JNI bindings
+-keep class com.googlecode.tesseract.android.** { *; }
+-keep class com.googlecode.leptonica.android.** { *; }
+-dontwarn com.googlecode.tesseract.android.**
+-dontwarn com.googlecode.leptonica.android.**
